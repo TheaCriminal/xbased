@@ -53,7 +53,7 @@ static void test_program(void)
     HT_CHECK(strstr(buf, "mulz(oPos.xyzz, c[58].xyzz)") != NULL);   /* R12 reads oPos */
     HT_CHECK(strstr(buf, "oFog.x = i.w;") != NULL);     /* the top masked component */
     HT_CHECK(strstr(buf, "vFog = oFog.x;") != NULL);
-    HT_CHECK(strstr(buf, "A0 = int(floor(m.x + 1.0 / 1024.0));") != NULL);
+    HT_CHECK(strstr(buf, "A0 = int(floor(m.x + " HLE_ARL_OVER "));") != NULL);
     HT_CHECK(strstr(buf, "c[clamp(A0 + 121, 0, 191)].zwww") != NULL);
     HT_CHECK(strstr(buf, "-c[clamp(A0 + 121, 0, 191)].xyyy") != NULL);
     HT_CHECK(strstr(buf, "oD1.xyzw = ") != NULL);
@@ -168,6 +168,12 @@ static void test_depth_range(void)
     k.wbuf = 1;                                         /* the pixel stage's depth */
     HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, -1, buf, sizeof(buf)) > 0);
     HT_CHECK(strstr(buf, "pc.mvp[1]") == NULL);
+    /* ... and nothing cut but behind the eye: the range's start is the pixel stage's */
+    HT_CHECK(strstr(buf, "vec4(ndc * w, 0.0, w)") != NULL && strstr(buf, "pc.mvp[2]") == NULL);
+    k.wbuf = 0;
+    k.zfree = 1;
+    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, -1, buf, sizeof(buf)) > 0);
+    HT_CHECK(strstr(buf, "vec4(ndc * w, 0.0, w)") != NULL && strstr(buf, "pc.mvp[2]") == NULL);
     g_hle_glsl_zinv = false;
 }
 
@@ -176,6 +182,23 @@ static void test_overflow(void)
 {
     HleVshKey k = { .in_mask = 1 };
     HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, -1, buf, 512) == 0);
+}
+
+/* The screen place of a vertex (ff.h): a whole number of a title's own program
+ * for the screen stays, a full-screen pass then reads each pixel's own texel
+ * (Urban Chaos: Riot Response's fog, #865); the rest go back 1/32, D3D's
+ * 0.53125 to a pixel's centre. */
+static void test_screen_place(void)
+{
+    HT_CHECK(hle_scr_place(0.0f, 1.0f) == 0.0f);
+    HT_CHECK(hle_scr_place(640.0f, 1.0f) == 640.0f);
+    HT_CHECK(hle_scr_place(-8.0f, 1.0f) == -8.0f);
+    HT_CHECK(hle_scr_place(0.53125f, 1.0f) == 0.5f);
+    HT_CHECK(hle_scr_place(100.5f, 1.0f) == 100.46875f);    /* only whole ones */
+    HT_CHECK(hle_scr_place(640.0f, 2.0f) == 639.96875f);    /* a vertex of the 3D scene */
+    HleVshKey k = { 0 };
+    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, -1, buf, sizeof(buf)) > 0);
+    HT_CHECK(strstr(buf, "vec2 scr = oPos.xy;\n" HLE_SUBPIXEL_GLSL("scr", "w")) != NULL);
 }
 
 int main(void)
@@ -188,5 +211,6 @@ int main(void)
     HT_RUN(test_unwritten_fog);
     HT_RUN(test_depth_range);
     HT_RUN(test_overflow);
+    HT_RUN(test_screen_place);
     HT_DONE();
 }

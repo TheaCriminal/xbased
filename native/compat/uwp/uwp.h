@@ -50,6 +50,10 @@ bool uwp_restart(void);
  * AppMemoryUsageLimit): 1 GB with Dev Home's App type, 5 GB with Game; 0
  * unknown. Once the app runs (uwp_app_started). */
 unsigned long long uwp_mem_limit(void);
+/* A message over the app from a thread that isn't the window's (SDL's box
+ * pumps the window's events, which on another thread is a crash inside
+ * SDL), till it's closed or max_s seconds went by. */
+void uwp_message(const char *title, const char *msg, int max_s);
 /* the console user's languages, first the preferred, as tags ("es-ES"):
  * how many went in tags (up to max) */
 int uwp_user_languages(char tags[][16], int max);

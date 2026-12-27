@@ -21,7 +21,8 @@
 void hle_disp_setup(void);
 /* Render thread. */
 int hle_disp_init(uint32_t w, uint32_t h);
-int hle_disp_begin_write(uint32_t swap_id, uint64_t value, bool movie);
+/* pa: the frame's memory (HleCmdSwap.pa). */
+int hle_disp_begin_write(uint32_t swap_id, uint64_t value, uint32_t pa, bool movie);
 /* ... its copy submitted: the presenter may take the slot from now on (the
  * one queue puts its reads after the copy). Made front before that (a
  * flip handled while the render thread was still writing it), a slot

@@ -7,6 +7,9 @@
  * case builds a section by hand, loads it on a hard disk folder of the
  * test's own, and looks at what is on the disk afterwards.
  *
+ * And the records of any section (native/state/state.c, nc_rec_get): what an
+ * older version of one stored, the fields dropped since included.
+ *
  *   clang -O1 -g -fsanitize=address -I<repo> -I<deps>/xxhash tests/native/state/cache_test.c \
  *       native/state/cache.c native/state/state.c -lz -lpthread -o cache_test
  */
@@ -15,6 +18,7 @@
 
 #include <dirent.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +40,61 @@ static int g_fail;
             g_fail++;                                                                                                  \
         }                                                                                                              \
     } while (0)
+
+/* A record as three versions stored it: `ticks` until 3, `count` since 3, and
+ * a record dropped in 2 between them. A dropped field's value reaches its
+ * member: a loader that made the new one of it got 0, and every state from
+ * before had its title's clock start again as it loaded. */
+typedef struct Sub {
+    uint16_t a;
+    bool b;
+} Sub;
+typedef struct Rec {
+    uint64_t ticks;
+    Sub sub[2];
+    uint32_t still;
+    uint64_t count;
+} Rec;
+
+static void records(void)
+{
+    static const NcField k_sub[] = {{"a", offsetof(Sub, a), NC_FT_U16, 2, 1, 1, 0, NULL},
+                                    {"b", offsetof(Sub, b), NC_FT_BOOL, 1, 1, 1, 0, NULL}};
+    static const NcRecord k_subs = {"Sub", k_sub, 2};
+    static const NcField k_f[] = {{"ticks", offsetof(Rec, ticks), NC_FT_U64, 8, 1, 1, 3, NULL},
+                                  {"sub", offsetof(Rec, sub), NC_FT_REC, sizeof(Sub), 2, 1, 2, &k_subs},
+                                  {"still", offsetof(Rec, still), NC_FT_U32, 4, 1, 1, 0, NULL},
+                                  {"count", offsetof(Rec, count), NC_FT_U64, 8, 1, 3, 0, NULL}};
+    static const NcRecord k_rec = {"Rec", k_f, 4};
+    static const uint8_t v1[] = {8, 7, 6, 5, 4, 3, 2, 1, 0x34, 0x12, 1, 0x78, 0x56, 0, 0xEF, 0xBE, 0xAD, 0xDE};
+    static const uint8_t v2[] = {8, 7, 6, 5, 4, 3, 2, 1, 0xEF, 0xBE, 0xAD, 0xDE};
+    const int before = g_fail;
+    Rec o = {.count = 9};
+    NcRd r = {v1, sizeof(v1), 0, false};
+    nc_rec_get(&r, &k_rec, &o, 1);
+    CHECK(!r.fail && r.pos == sizeof(v1) && o.ticks == 0x0102030405060708u && o.still == 0xDEADBEEFu);
+    CHECK(o.sub[0].a == 0x1234 && o.sub[0].b && o.sub[1].a == 0x5678 && !o.sub[1].b && o.count == 9);
+    o = (Rec){.sub = {{7, true}}, .count = 9};
+    r = (NcRd){v2, sizeof(v2), 0, false};
+    nc_rec_get(&r, &k_rec, &o, 2);
+    CHECK(!r.fail && r.pos == sizeof(v2) && o.ticks == 0x0102030405060708u && o.still == 0xDEADBEEFu);
+    CHECK(o.sub[0].a == 7 && o.count == 9);
+    /* what this version writes has none of the dropped ones, and reads back the same */
+    NcBuf b = {0};
+    o = (Rec){.ticks = 5, .sub = {{7, true}}, .still = 3, .count = 0x1122334455667788u};
+    nc_rec_put(&b, &k_rec, &o);
+    CHECK(!b.fail && b.len == 12);
+    Rec n = {0};
+    r = (NcRd){b.p, b.len, 0, false};
+    nc_rec_get(&r, &k_rec, &n, 3);
+    CHECK(!r.fail && r.pos == b.len && n.still == 3 && n.count == o.count && !n.ticks && !n.sub[0].a);
+    /* cut short, it says so */
+    r = (NcRd){v1, 9, 0, false};
+    nc_rec_get(&r, &k_rec, &n, 1);
+    CHECK(r.fail);
+    nc_buf_free(&b);
+    printf("%s a record's older versions, the fields dropped since included\n", g_fail == before ? "PASS" : "FAIL");
+}
 
 static bool exists(const char *fmt, ...)
 {
@@ -121,6 +180,7 @@ static bool load(const char *const *dirs, unsigned ndirs, const char *file)
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);   /* a line is out before the sanitizer may stop the program */
+    records();
     const char *tmp = getenv("TMP");
     char top[300];
     snprintf(top, sizeof(top), "%s/cache_test_%d", tmp && tmp[0] ? tmp : ".", (int)getpid());

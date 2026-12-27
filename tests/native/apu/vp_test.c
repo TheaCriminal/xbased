@@ -3,8 +3,9 @@
  * over a guest memory of the test's own: a loop plays every sample of its
  * length whatever the length, a sound and a stream's segments play each of
  * theirs once, a sound started the way DirectSound starts one from a given
- * position plays from there to its end, and a loop that starts past its end
- * is silence, not a hang.
+ * position plays from there to its end, a loop that starts just before its
+ * buffer (-1) plays on round it, and one that starts past its end is silence,
+ * not a hang. And which voices are 3D ones: by their list, not their number.
  */
 #include "native/dev/apu/vp/vp.c"
 
@@ -205,6 +206,66 @@ static void from_position(MCPXAPUState *d, uint32_t n, uint32_t pos, int frames)
     check(ok && !active(d), "a sound doesn't play from its position to its end: length, position", (int)n, (int)pos);
 }
 
+/* a loop's start before the buffer: its 24 bits' top, the samples there first */
+static void before(MCPXAPUState *d, uint32_t back)
+{
+    const uint32_t base = 40, n = 77;
+    voice(d, NV_PAVS_VOICE_CFG_FMT_LOOP, 0x1000000u - back, n - 1);
+    voice_set_mask(d, V, NV_PAVS_VOICE_CUR_PSL_START, NV_PAVS_VOICE_CUR_PSL_START_BA, 2 * base);
+    int at = NUM_SAMPLES_PER_FRAME;
+    bool ok = true;
+    uint32_t i = base;
+    for (uint32_t s = 0; s < 1000; s++) {
+        ok &= next(d, &at) == value(i);
+        i = i + 1 < base + n ? i + 1 : base - back;
+    }
+    check(ok && active(d), "a loop that starts before its buffer doesn't go round it: samples before", (int)back, 0);
+}
+
+/* Knockout Kings 2002's voice for the right speaker: 2Fh, on the 2D list with
+ * no HRTF entry, its second route alone open, into bin 1 at -6 dB. It is heard
+ * there as voice 100 is; on the 3D list its first four routes are the ears of
+ * an entry it hasn't got. */
+static void speaker(MCPXAPUState *d, uint16_t v, int list, bool heard)
+{
+    static const uint32_t words[][2] = {
+        { NV_PAVS_VOICE_CFG_VBIN, 0x0C041422 },
+        { NV_PAVS_VOICE_CFG_FMT, 0x5200E00B },
+        { NV_PAVS_VOICE_CFG_HRTF_TARGET, HRTF_NULL_HANDLE },
+        { NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE },
+        { NV_PAVS_VOICE_PAR_OFFSET, NV_PAVS_VOICE_PAR_OFFSET_EALVL },
+        { NV_PAVS_VOICE_PAR_NEXT, 0x95F },
+        { NV_PAVS_VOICE_TAR_VOLA, 0x180FFFFF },
+        { NV_PAVS_VOICE_TAR_VOLB, 0xFFFFFFFF },
+        { NV_PAVS_VOICE_TAR_VOLC, 0xFFFFFFFF },
+    };
+    float bins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME] = { 0 };
+    float out[NUM_SAMPLES_PER_FRAME][2], six[NUM_SAMPLES_PER_FRAME][6];
+    memset(g_apu_ram + VOICES, 0, MCPX_HW_MAX_VOICES * NV_PAVS_SIZE);
+    memset(&d->vp.filters[v], 0, sizeof(d->vp.filters[v]));
+    for (unsigned i = 0; i < ARRAY_SIZE(words); i++) {
+        voice_set_mask(d, v, words[i][0], 0xFFFFFFFF, words[i][1]);
+    }
+    for (int f = 0; f < 8; f++) {
+        memset(out, 0, sizeof(out));
+        memset(six, 0, sizeof(six));
+        voice_process(d, d->vp.voice_cache, bins, out, six, v, list);
+    }
+    float level[2] = { 0 }, others = 0;
+    for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+        level[0] = fmaxf(level[0], fabsf(out[i][0]));
+        level[1] = fmaxf(level[1], fabsf(out[i][1]));
+        for (int ch = 0; ch < 6; ch++) {
+            others = ch == 1 ? others : fmaxf(others, fabsf(six[i][ch]));
+        }
+        check(six[i][1] == out[i][1], "the right speaker of six isn't the right of two: voice, list", v, list);
+    }
+    /* (sample 255 or so of the data, half as loud) */
+    check(heard ? level[1] > 0.003f && level[1] < 0.005f : level[1] == 0.0f,
+          "the right speaker's voice: number, list", v, list);
+    check(level[0] == 0.0f && others == 0.0f, "the right speaker's voice is heard on another: number, list", v, list);
+}
+
 int main(void)
 {
     g_apu_ram = calloc(1, RAM_SIZE);
@@ -232,6 +293,20 @@ int main(void)
     from_position(d, 5000, 1, 3);
     from_position(d, 5000, 4999, 2);
     from_position(d, 100, 64, 5);
+
+    before(d, 1);
+    before(d, 33);
+
+    attenuation_init();
+    filter_coefficient_init();
+    lagrange_init();
+    d->monitor.point = MCPX_APU_DEBUG_MON_VP;
+    g_apu_out_channels = 6;
+    speaker(d, 100, VOICE_LIST_2D, true);
+    speaker(d, 0x2F, VOICE_LIST_2D, true);
+    speaker(d, 0x2F, VOICE_LIST_MP, true);
+    speaker(d, 0x2F, VOICE_LIST_3D, false);
+    g_apu_out_channels = 2;
 
     /* a loop that starts past its end */
     voice(d, NV_PAVS_VOICE_CFG_FMT_LOOP, 500, 100);

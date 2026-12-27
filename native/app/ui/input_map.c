@@ -2,6 +2,9 @@
  * xbased front end — controller mapping (input_map.h).
  */
 #include "native/app/ui/input_map.h"
+#ifdef __APPLE__
+#include "native/app/mac/og_pad.h"
+#endif
 #include "native/arcade/profiles.h"
 #include "native/core/nc.h"
 #include "native/dev/usb.h"
@@ -1818,6 +1821,12 @@ static float pad_pressure(SDL_Gamepad *g, int button)
         [SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER] = 11, [SDL_GAMEPAD_BUTTON_DPAD_UP] = 12,
         [SDL_GAMEPAD_BUTTON_DPAD_DOWN] = 13, [SDL_GAMEPAD_BUTTON_DPAD_LEFT] = 14,
         [SDL_GAMEPAD_BUTTON_DPAD_RIGHT] = 15};
+#ifdef __APPLE__
+    const float og = og_pad_pressure(g, button);
+    if (og >= 0) {
+        return og;
+    }
+#endif
     if (!g || button < 0 || button > SDL_GAMEPAD_BUTTON_DPAD_RIGHT || !k_axis[button] ||
         SDL_GetGamepadType(g) != SDL_GAMEPAD_TYPE_PS3) {
         return -1;
@@ -1878,13 +1887,18 @@ int im_duke_bw_shoulder(SDL_JoystickID id, int raw)
 }
 
 /* A stick as the game gets it. The dead zone is a circle around the centre,
- * not a band along each axis (that cut diagonals), and the stick keeps its
- * circle (round, the default): pushed fully diagonal it reads about 0.7 on
- * each axis. Square stretches the circle onto the square, full on both axes
- * at any angle, for a game that wants its corners (aim on a diagonal is then
- * faster than straight: Halo 2's). The range scales the result, for a stick
- * that doesn't reach its edge (above 100%) or games too quick to it (below).
- * Keys already give the square's corners and stay as they are. */
+ * not a band along each axis (that cut diagonals), and round (the default)
+ * gives what the stick does, as the console would: full on an axis pushed
+ * straight, and on a diagonal a little past the circle, where a controller's
+ * stick still goes (an Xbox Series one's reads some 0.8 on each axis there).
+ * Games were made for that: cut at the circle, 0.71, Ed, Edd n Eddy's
+ * characters walked on diagonals and only ran straight (#917). It ends at
+ * IM_STICK_PAST, for keys and sticks that do give the square's corners.
+ * Square stretches the circle onto the square, full on both axes at any
+ * angle, and a half push with it: Halo 2's aim, as fast on a full diagonal
+ * either way, is over five times as fast on a half one. The range scales the
+ * result, for a stick that doesn't reach its edge (above 100%) or games too
+ * quick to it (below). */
 void im_stick(float x, float y, float dz, float antidz, float range, bool round, float *ox, float *oy)
 {
     im_stick_c(x, y, dz, antidz, range, round, NULL, ox, oy);
@@ -1899,6 +1913,7 @@ void im_stick_c(float x, float y, float dz, float antidz, float range, bool roun
         return;
     }
     float len = (r - dz) / (1 - dz);
+    const float past = !round || len <= 1 ? 1 : len < IM_STICK_PAST ? len : IM_STICK_PAST;
     len = len > 1 ? 1 : len;
     if (curve) {
         /* the response curve: straight lines through 0, its four points
@@ -1912,7 +1927,7 @@ void im_stick_c(float x, float y, float dz, float antidz, float range, bool roun
      * not at 0, so a game's dead zone of that size is crossed at once (many
      * Xbox games ignore the first quarter or more of the travel themselves,
      * made for the Duke's loose sticks) */
-    len = (antidz + len * (1 - antidz)) * range;
+    len = (antidz + len * (1 - antidz)) * range * past;
     const float ux = x / r, uy = y / r;
     const float m = round ? 1 : fabsf(ux) > fabsf(uy) ? fabsf(ux) : fabsf(uy);
     const float sx = ux / m * len, sy = uy / m * len;
@@ -2002,10 +2017,6 @@ static bool mouse_stick(const ImMap *m, float *ox, float *oy)
     const float r = sqrtf(x * x + y * y);
     if (r < 0.01f) {
         return false;
-    }
-    if (r > 1) {
-        x /= r;
-        y /= r;
     }
     const int s = m->mouse_stick == 1 ? 0 : 1;     /* the stick it moves: that one's settings */
     im_stick(x, y, 0, m->stick_antidz[s], m->stick_range[s], m->stick_round[s], ox, oy);

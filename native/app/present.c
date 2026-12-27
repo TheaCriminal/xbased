@@ -127,26 +127,6 @@ void nc_present_set_crop(int l, int r, int t, int b)
     g_crop_b = crop_side(b, 72);
 }
 
-/* the console's pixels left after the crop, across and down */
-static float crop_w(void)
-{
-    return 640.0f - (float)(g_crop_l + g_crop_r);
-}
-
-static float crop_h(void)
-{
-    return 480.0f - (float)(g_crop_t + g_crop_b);
-}
-
-/* How much overscan and the crop grow the frame, each axis: what's past
- * the frame's place is cut off (hle_present_set_clip) */
-static void growth(float *kx, float *ky)
-{
-    const float k = g_overscan > 0 ? 100.0f / (100.0f - (float)g_overscan) : 1.0f + (float)g_overscan / 100.0f;
-    *kx = k * 640.0f / crop_w();
-    *ky = k * 480.0f / crop_h();
-}
-
 void nc_present_set_overscan(int pct)
 {
     g_overscan = pct < -20 ? -20 : pct > 20 ? 20 : pct;
@@ -223,24 +203,26 @@ static void debug_poll(void)
     g_dbg.average = !strstr(v, "noaverage");
 }
 
-/* The frame's half size in the window (clip space): letterboxed to the
- * chosen shape: auto (a TV's for standard definition, HD frames their
- * own), 4:3, 16:9, or the window's (stretched). */
-static void place(uint32_t fw, uint32_t fh, uint32_t ww, uint32_t wh, float *sx, float *sy)
+/* What the frame's place in the window goes by (vk/fit.h): the shape
+ * chosen, a TV's for a standard definition frame in Automatic and an HD
+ * frame's own, 4:3, 16:9 or the window's (stretched), the crops and overscan. */
+static HleFitIn fit_in(uint32_t fw, uint32_t fh, uint32_t ww, uint32_t wh)
 {
-    const float wa = (float)ww / (float)wh;
-    float fa = (float)fw / (float)fh;
+    const uint32_t m = nc_dev_nv2a_av_mode(), reg = (m >> 16) & 0xFFu;
+    HleFitIn in = {.ww = (float)ww, .wh = (float)wh, .crop = {g_crop_l, g_crop_r, g_crop_t, g_crop_b},
+                   .overscan = g_overscan};
+    bool wide = false;
     switch (g_aspect) {
     case NC_ASPECT_4_3:
-        fa = 4.0f / 3.0f;
+        in.shape = 4.0f / 3.0f;
         break;
     case NC_ASPECT_16_9:
-        fa = 16.0f / 9.0f;
+        in.shape = 16.0f / 9.0f;
         break;
     case NC_ASPECT_STRETCH:
-        fa = wa;
         break;
     default:
+        in.shape = (float)fw / (float)fh;
         /* A standard-definition frame (640x480, 720x480, 640x576, 720x576:
          * under 16:10) is the TV's whole 4:3 picture, whatever its pixel
          * count (the XDK's video modes: all four are native resolutions of
@@ -251,20 +233,19 @@ static void place(uint32_t fw, uint32_t fh, uint32_t ww, uint32_t wh, float *sx,
          * (native/kernel/ex.c nc_kernel_av_title_scan: the one choice that
          * holds at 480p, whose AV mode is the same for both shapes); else,
          * on a standard-definition output, the AV mode's WSS flag (bit 28,
-         * which D3D sets from it); else the console's setting. A frame
-         * fills its shape, but for the 10x11 pixel modes (below). A
+         * which D3D sets from it); else the console's setting. A
          * widescreen patch's picture is 16:9 whatever the title says: Bloody
          * Roar Extreme's and Rayman 3's still tell D3D 4:3, and their 16:9
          * came out squeezed into a 4:3 box (#532). But not a movie's frame,
          * which the patch leaves as it was: the shape it has without one
          * (#898). */
-        if (fa < 1.6f) {
-            const uint32_t t = nc_dev_nv2a_av_title(), m = nc_dev_nv2a_av_mode();
-            const bool wide = g_ws_patch && !hle_present_frame_movie() ? true
-                              : t        ? t == 2
-                              : m && !(m & 0x80000000u) ? (m & 0x10000000u) != 0
-                                                        : g_widescreen;
-            fa = wide ? 16.0f / 9.0f : 4.0f / 3.0f;
+        if (in.shape < 1.6f) {
+            const uint32_t t = nc_dev_nv2a_av_title();
+            wide = g_ws_patch && !hle_present_frame_movie() ? true
+                   : t        ? t == 2
+                   : m && !(m & 0x80000000u) ? (m & 0x10000000u) != 0
+                                             : g_widescreen;
+            in.shape = wide ? 16.0f / 9.0f : 4.0f / 3.0f;
         }
         break;
     }
@@ -273,41 +254,21 @@ static void place(uint32_t fw, uint32_t fh, uint32_t ww, uint32_t wh, float *sx,
      * pixels taller and thinner, the picture 10/11 of its shape's width with
      * black at each side, and their titles draw for that (the XDK: a
      * projection of 4:3.3). Filling the shape made them 10 % too wide:
-     * Grand Theft Auto San Andreas's round map an ellipse (#754). Not when
-     * the picture is stretched, or set to 16:9 whatever the title draws. */
-    if (g_aspect != NC_ASPECT_STRETCH && g_aspect != NC_ASPECT_16_9) {
-        const uint32_t m = nc_dev_nv2a_av_mode(), reg = (m >> 16) & 0xFFu;
-        if (m && reg >= 0x0F && reg <= 0x12) {
-            fa *= 10.0f / 11.0f;
-        }
-    }
-    /* the crop cuts the frame, it doesn't stretch it: the place takes the
-     * shape of what is left (Metal Gear Solid 2's 640 x 448 picture inside
-     * its 480 lines, 16 cut off the top and the bottom: 1.43, not 4:3 with
-     * the picture stretched 7 % taller), and the frame, grown each way by
-     * what is cut off that way (growth), keeps its own */
-    if (g_aspect != NC_ASPECT_STRETCH) {
-        fa *= crop_w() / 640.0f * 480.0f / crop_h();
-    }
-    *sx = *sy = 1.0f;
-    if (wa > fa) {
-        *sx = fa / wa;
-    } else {
-        *sy = wa / fa;
-    }
-    /* overscan as a TV's: that much of the frame hidden past its place's
-     * edges (the frame grown: 10% hidden, 90% shown), or underscan, that
-     * much border; the same shape */
-    float kx, ky;
-    growth(&kx, &ky);
-    *sx *= kx;
-    *sy *= ky;
+     * Grand Theft Auto San Andreas's round map an ellipse (#754). A 16:9
+     * title's fills the shape in Automatic all the same, in proportion: the
+     * black beside it was past the edges of a widescreen TV, and on a 16:9
+     * screen Burnout 3 had bars all round. Not when the picture is
+     * stretched, or set to 16:9 whatever the title draws. */
+    in.narrow = m && reg >= 0x0F && reg <= 0x12 && (g_aspect == NC_ASPECT_AUTO || g_aspect == NC_ASPECT_4_3);
+    in.fill = in.narrow && wide;
+    return in;
 }
 
 /* A change of the shape chosen (Settings, the in-game menu's over the
  * picture) eases the frame into its new place over a fifth of a second
  * instead of jumping; the frame's own changes (a game's mode) don't. */
-static float g_cur_sx = -1.0f, g_cur_sy, g_from_sx, g_from_sy;
+static HleFit g_cur, g_from;
+static bool g_cur_on;           /* g_cur: this run's last picture's place */
 static uint64_t g_tween_t0;
 static uint64_t g_shape = ~0ull;
 
@@ -318,17 +279,16 @@ static uint64_t crops(void)
            (uint64_t)(uint32_t)g_crop_b << 24;
 }
 
-static void tween(float *sx, float *sy)
+static void tween(HleFit *to)
 {
     const uint64_t shape = (uint64_t)(uint32_t)g_aspect | (uint64_t)g_widescreen << 4 |
                            (uint64_t)(uint32_t)(g_overscan + 64) << 8 | crops() << 16;
     const uint64_t now = now_ns();
-    if (g_cur_sx < 0.0f) {
+    if (!g_cur_on) {
         g_shape = shape;
     } else if (shape != g_shape) {
         g_shape = shape;
-        g_from_sx = g_cur_sx;
-        g_from_sy = g_cur_sy;
+        g_from = g_cur;
         g_tween_t0 = now;
     }
     if (g_tween_t0) {
@@ -337,12 +297,14 @@ static void tween(float *sx, float *sy)
             g_tween_t0 = 0;
         } else {
             const float e = 1.0f - (1.0f - k) * (1.0f - k) * (1.0f - k);
-            *sx = g_from_sx + (*sx - g_from_sx) * e;
-            *sy = g_from_sy + (*sy - g_from_sy) * e;
+            for (int i = 0; i < 4; i++) {
+                to->frame[i] = g_from.frame[i] + (to->frame[i] - g_from.frame[i]) * e;
+                to->sight[i] = g_from.sight[i] + (to->sight[i] - g_from.sight[i]) * e;
+            }
         }
     }
-    g_cur_sx = *sx;
-    g_cur_sy = *sy;
+    g_cur = *to;
+    g_cur_on = true;
 }
 
 static uint64_t g_presented_ns;     /* the last picture's present */
@@ -1093,6 +1055,9 @@ bool nc_present_frame(HleWindow *win)
     }
     if (!as_they_come) {
         nc_dev_nv2a_display_pickup(now_ns()); /* the vblank keeps clear of it */
+        if (fresh) {
+            nc_dev_nv2a_display_came(look.came_ns);
+        }
     }
 #ifdef FILL_REFRESHES
     if (fill) {
@@ -1101,21 +1066,12 @@ bool nc_present_frame(HleWindow *win)
         hle_present_keep(!fresh);
     }
 #endif
-    float sx = 1.0f, sy = 1.0f;
+    HleFitIn in = {.ww = (float)ww, .wh = (float)wh};
+    HleFit fit = HLE_FIT_WINDOW;
     if (hle_present_frame(&fw, &fh)) {
-        place(fw, fh, ww, wh, &sx, &sy);
-        tween(&sx, &sy);
-        /* grown (overscan, the crop): what's past the frame's place is cut
-         * off there, as a TV's frame does, not shown over the bars beside
-         * it (a 4:3 game's edges in a wide window stayed in sight) */
-        float kx, ky;
-        growth(&kx, &ky);
-        hle_present_set_clip(kx > 1.0f ? sx / kx : 1.0f, ky > 1.0f ? sy / ky : 1.0f);
-        hle_present_set_growth(kx, ky);
-        /* a crop more on one side than the other: the frame moved over by
-         * half the difference, so what is left of it fills the place (#756:
-         * Tomb Raider's flicker at the bottom alone cut off, the top kept) */
-        hle_present_set_shift((float)(g_crop_l - g_crop_r) / 640.0f, (float)(g_crop_t - g_crop_b) / 480.0f);
+        in = fit_in(fw, fh, ww, wh);
+        hle_fit(&in, &fit);
+        tween(&fit);
         /* (the run before's last picture isn't this one's first: a state's load
          * faded into it, drawn in a shape this run hadn't told yet, #860) */
         if (!hle_present_frame_kept()) {
@@ -1124,7 +1080,7 @@ bool nc_present_frame(HleWindow *win)
     }
     const float fps = nc_osd_fps();
     hle_present_set_osd(nc_osd_level() ? (fps > 0 ? fps : 0.01f) : 0);
-    hle_present_end(sx, sy, fxaa, upscale, g_dbg.average, g_down, key);
+    hle_present_end(&in, &fit, fxaa, upscale, g_dbg.average, g_down, key);
     g_presented_ns = now_ns();
     turn_taken(g_presented_ns);
 #ifdef FILL_REFRESHES
@@ -1162,8 +1118,7 @@ void nc_present_run_reset(void)
     __atomic_store_n(&g_shown, false, __ATOMIC_RELAXED);
     g_win_presented = g_win_start_ns = g_last_present_ns = g_seen_presented = 0;
     g_fps = g_avg_ms = g_last_ms = 0.0f;
-    g_cur_sx = -1.0f;
-    g_cur_sy = g_from_sx = g_from_sy = 0.0f;
+    g_cur_on = false;
     g_tween_t0 = 0;
     g_shape = ~0ull;
     g_presented_ns = g_fresh_ns = g_turn_ns = 0;

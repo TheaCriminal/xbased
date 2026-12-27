@@ -5,6 +5,7 @@
 #include "native/app/touch.h"
 #include "native/app/ui/config.h"
 #include "native/app/ui/i18n.h"
+#include "native/app/ui/input_map.h"
 #include "native/app/ui/ui.h"
 #include "native/compat/android/android_app.h"
 
@@ -262,12 +263,11 @@ static void steer(int i, float x, float y)
     float vx = (x - cx) / r, vy = (y - cy) / r;
     const float len = sqrtf(vx * vx + vy * vy);
     if (k_ctl[i].kind == TC_STICK) {
-        if (len > 1) {
-            vx /= len;
-            vy /= len;
-        }
-        g_tc.s[i].vx = vx;
-        g_tc.s[i].vy = vy;
+        /* past its ring as far as a controller's stick goes on a diagonal
+         * (im_stick) */
+        const float k = len > IM_STICK_PAST ? IM_STICK_PAST / len : 1;
+        g_tc.s[i].vx = fmaxf(-1, fminf(1, vx * k));
+        g_tc.s[i].vy = fmaxf(-1, fminf(1, vy * k));
         return;
     }
     uint16_t d = 0;

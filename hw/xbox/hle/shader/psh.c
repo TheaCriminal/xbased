@@ -963,7 +963,11 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
             break;
         }
         case HLE_PST_DOT_STR_3D:                    /* stage 3: (dot1, dot2, dot3) */
-            put(&b, HLE_PSH_TKIND(k, s) ? "  vec4 t%u = samp2(%uu, vec2(dot1, dot2));\n"
+            /* a 2D texture at the first two, in its own units as DOT_ST's: a linear one's are
+             * texels. The Matrix: Path of Neo's liquid metal reads the frame so far, a 512 x 256
+             * linear copy, at each pixel's own place moved by the metal's ripples; taken as
+             * 0..1 they were all past its edge, and Neo's hand was black (#924) */
+            put(&b, HLE_PSH_TKIND(k, s) ? "  vec4 t%u = samp(%uu, vec2(dot1, dot2));\n"
                                         : "  vec4 t%u = samp3(%uu, vec3(dot1, dot2, dot3));\n", s, s);
             break;
         case HLE_PST_DOTPRODUCT:
@@ -1062,7 +1066,9 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
         main_start(&b, k, 0);
         mix_2d(&b, k);
     }
-    if (k->fbfetch & HLE_FB_ZEQ) {
+    if ((k->fbfetch & HLE_FB_ZEQ) && k->wbuf) {
+        put(&b, HLE_ZEQ_WTEST_GLSL, HLE_ZEQ_STEP_GLSL(k->fbfetch));
+    } else if (k->fbfetch & HLE_FB_ZEQ) {
         put(&b, "%s", HLE_ZEQ_TEST_GLSL(k->fbfetch));
     }
     static const char *const k_dbg[17] = {

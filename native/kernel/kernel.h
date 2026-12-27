@@ -191,8 +191,10 @@ typedef struct NcThread {
     bool slice_expired;
     /* NT's wait boost (KiUnwaitThread): a thread a signal woke runs at
      * priority + the signal's increment (up to 15) until a quantum of its
-     * ends, a step a quantum. no_boost: KeSetDisableBoostThread's. */
+     * ends, a step a quantum: boost_ns is what it has spent of the one it is
+     * on (nc_ps_boost_spend). no_boost: KeSetDisableBoostThread's. */
     int boost;
+    uint64_t boost_ns;
     bool no_boost;
     int8_t saturation;              /* KeSetBasePriorityThread's +-16: +1, -1, else 0 */
     /* The IRQL a thread waits at when it waited at DISPATCH_LEVEL or above
@@ -391,6 +393,12 @@ uint32_t nc_pool_spare_bytes(NcKernel *k);
 /* mm.c: physical memory held by contiguous allocations and by committed
  * virtual memory (bytes), and the number of contiguous blocks. */
 void nc_mm_usage(NcKernel *k, uint32_t *contig_bytes, uint32_t *virtual_bytes, unsigned *contig_blocks);
+/* mm.c: want bytes of RAM free, the pages only the emulation spends given
+ * back for them if they make up what's missing; false: not even with them. */
+bool nc_mm_make_room(NcKernel *k, uint32_t want);
+/* mm.c: what every page of RAM holds and who has the most, to the log (when
+ * an allocation finds none). */
+void nc_mm_log_use(NcKernel *k, const char *why);
 /* mm.c: frees the contiguous blocks that code in [lo, hi) allocated (a mod's
  * buffers once its code is gone); returns their bytes. */
 uint32_t nc_mm_contig_free_callers(NcKernel *k, uint32_t lo, uint32_t hi);
@@ -467,6 +475,10 @@ void nc_ps_schedule(NcKernel *k, NcFrame *f);
 /* The running thread's slice is due (clock_tick): a ready thread of its
  * priority or above takes over, or it gets another. */
 void nc_ps_slice_end(NcKernel *k, uint64_t now);
+/* t's wait boost has cost ns more of a quantum (the time it ran, or
+ * NC_WAIT_COST_NS for a wait of its): a step of it goes at the quantum's end. */
+#define NC_WAIT_COST_NS 3333334u
+void nc_ps_boost_spend(NcKernel *k, NcThread *t, uint64_t ns);
 /* The running thread gives way (Sleep(0), polling) to a ready thread of its
  * priority or above: rescheduled at the back of its priority's queue. */
 bool nc_ps_yield(NcKernel *k);   /* false: no other thread ready, no yield */
@@ -539,6 +551,10 @@ void nc_kernel_set_language_fixed(bool fixed);
 /* ex.c: the console's audio setting (XC_AUDIO_FLAGS): stereo, or Dolby
  * Digital on (the games mix six channels). Before the title starts. */
 void nc_kernel_set_audio(bool surround);
+/* ... as the title sees it (XC_AUDIO_FLAGS), for the savestates: a title may
+ * read it again at any time (kstate.c) */
+uint32_t nc_kernel_audio_flags(NcKernel *k);
+void nc_kernel_audio_flags_set(NcKernel *k, uint32_t flags);
 /* ex.c: PAL titles at 60 Hz (the console's PAL-60 setting, NC_VIDEO_PAL60
  * in the video flags; the default) or at 50 Hz. Before the title starts. */
 void nc_kernel_set_pal60(bool on);
@@ -623,6 +639,25 @@ void nc_ke_clear_event(NcKernel *k, uint32_t event);
 /* A packet on an I/O completion port (its object): an I/O of a file
  * associated with it finished. */
 void nc_ke_port_queue(NcKernel *k, uint32_t port, uint32_t key, uint32_t ctx, uint32_t status, uint32_t info);
+/* The ports there are, for their objects' end (ob.c) and their state (PORT):
+ * each one's object and its packets, the first at head. */
+#define NC_PORT_SIZE 0x28u              /* the object: a KQUEUE */
+#define NC_PORT_PACKETS 512
+typedef struct NcPortPacket {
+    uint32_t key, ctx, status, info;
+} NcPortPacket;
+typedef struct NcPort {
+    uint32_t obj;
+    uint32_t head, n;
+    NcPortPacket p[NC_PORT_PACKETS];
+} NcPort;
+NcPort *nc_ke_port(unsigned i);         /* the i-th, NULL past them */
+NcPort *nc_ke_port_add(uint32_t obj);   /* empty, for a new object (NULL: no memory) */
+void nc_ke_port_gone(uint32_t obj);     /* its object goes */
+void nc_ke_ports_drop(void);            /* none left */
+/* Where thread slot i's NtRemoveIoCompletion has its packet written:
+ * KeyContext, ApcContext, IoStatusBlock */
+uint32_t *nc_ke_port_out(unsigned i);
 /* KeInitializeEvent: type 0 notification, 1 synchronization. */
 void nc_ke_init_event(NcKernel *k, uint32_t event, unsigned type, bool signaled);
 /* The running thread waits for the host's work for its call (no object, no
@@ -855,6 +890,14 @@ int nc_io_title_device_mode(uint32_t title_id, const char *name);
 bool nc_io_title_disc_fast(uint32_t title_id);
 /* A file object's handle closed (ob.c). */
 void nc_io_close(NcKernel *k, uint32_t object);
+/* The completion port (its object, 0 none) and key of the file open in slot
+ * i, which holds a reference to the port; NULL past the slots */
+typedef struct NcFilePort {
+    uint32_t port, key;
+} NcFilePort;
+NcFilePort *nc_io_file_port(unsigned i);
+/* A file object's slot, -1 unless it's a file open for overlapped I/O */
+int nc_io_async_slot(NcKernel *k, uint32_t object);
 /* Completes the overlapped disc reads the reader thread finished (cheap when
  * none did): on every kernel entry and in the scheduler's loop. */
 void nc_io_poll(NcKernel *k);

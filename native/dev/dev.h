@@ -85,6 +85,8 @@ bool nc_dev_nv2a_vblank_timed(void);
 /* The presenter looked for a new front image (host monotonic ns): the vblank
  * keeps half a panel period from its pickups. */
 void nc_dev_nv2a_display_pickup(uint64_t ns);
+/* ... and it picked up one that came then */
+void nc_dev_nv2a_display_came(uint64_t ns);
 /* The panel's next vsync after `after` (host monotonic ns); 0 if not known. */
 uint64_t nc_dev_nv2a_next_vsync(uint64_t after);
 /* Register files for the remaining windows (0xFE000000-0xFFFFFFFF). */

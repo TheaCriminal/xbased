@@ -102,6 +102,7 @@ build() { # name, sources and flags...
 }
 build xc_test -I. tests/native/xc/xc_test.c native/kernel/xc_crypto.c
 build case_test -I. tests/native/rtl/case_test.c
+build present_params_test -I. tests/native/kernel/present_params_test.c
 build debugopts_test -I. tests/native/core/debugopts_test.c native/core/debugopts.c
 build log_test -D_GNU_SOURCE -I. tests/native/core/log_test.c native/core/log.c
 build glib_test -Inative/compat/glib tests/native/compat/glib_test.c native/compat/glib/glib.c -lpthread
@@ -159,7 +160,7 @@ fi
 # the xemu importer's re-signing of saves laid out as games make them (needs the app's SDL)
 if [ -f "$APP/sdl3/libSDL3.a" ]; then
   if [ "$PLAT" = win ]; then
-    build xemu_resign_test -g -I. "-I$DEPS/SDL3/include" "-I$APP/sdl3/include-revision" -Inative/third_party/stb tests/native/app/xemu_resign_test.c native/kernel/xc_crypto.c native/kernel/save_mac.c "-L$APP/sdl3" -lSDL3 -lsetupapi -lwinmm -limm32 -lversion -lole32 -loleaut32 -luuid -lgdi32 -lcfgmgr32
+    build xemu_resign_test -g -D_GNU_SOURCE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 -I. -Inative/compat/win/include -include nc_win_posix.h "-I$DEPS/SDL3/include" "-I$APP/sdl3/include-revision" -Inative/third_party/stb tests/native/app/xemu_resign_test.c native/kernel/xc_crypto.c native/kernel/save_mac.c native/compat/win/win.c "-L$APP/sdl3" -lSDL3 -lsetupapi -lwinmm -limm32 -lversion -lole32 -loleaut32 -luuid -lgdi32 -lcfgmgr32 -lws2_32 -liphlpapi -lbcrypt -lsynchronization -lpthread
     build cover_own_test -g -I. "-I$DEPS/SDL3/include" "-I$APP/sdl3/include-revision" -Inative/third_party/stb tests/native/app/cover_own_test.c "-L$APP/sdl3" -lSDL3 -lsetupapi -lwinmm -limm32 -lversion -lole32 -loleaut32 -luuid -lgdi32 -lcfgmgr32
   else
     build xemu_resign_test -g -I. "-I$DEPS/SDL3/include" "-I$APP/sdl3/include-revision" -Inative/third_party/stb tests/native/app/xemu_resign_test.c native/kernel/xc_crypto.c native/kernel/save_mac.c "-L$APP/sdl3" -lSDL3 "${SDLF[@]}"

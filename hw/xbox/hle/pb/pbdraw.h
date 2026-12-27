@@ -28,6 +28,13 @@ void hle_pbd_run(uint32_t m, bool noninc, const uint32_t *w, uint32_t n);
  * takes (kelvin: the 3D object's), which draws what was joined unless the
  * method continues it; hle_pbd_join_flush draws it. */
 extern bool g_pbd_join_on;
+/* The next draw of the join begins there in the push buffer (GET; 0: next):
+ * the methods up to it change nothing, not checked */
+extern uint32_t g_pbd_join_to;
+/* Whether method m, value v, leaves everything as it is: a register, a
+ * matrix or a constant written the value it has; *cload: the constant the
+ * next SET_TRANSFORM_CONSTANT words are. */
+bool hle_pbd_same(uint32_t m, uint32_t v, uint32_t *cload);
 void hle_pbd_join_check(uint32_t m, uint32_t v, bool kelvin);
 void hle_pbd_join_flush(void);
 /* A strip begun: its indices, its end and the next one's begin at once
@@ -69,9 +76,10 @@ void hle_pbd_boundary(uint64_t value);
 /* Decode thread: the display's gamma ramp (R / G / B planes), at once. */
 void hle_pbd_gamma(const uint8_t rgb[3][256]);
 /* The host: D3D's vblank handler flipped (the flip read counter moved), the
- * display starting at start (PCRTC_START): the oldest frame swapped and not
- * yet shown goes on screen. At the target being drawn (hle_pbd_trap), the
- * swap that comes is one flipped (hle_pbd_scanout). Any thread. */
+ * display starting at start (PCRTC_START): the newest frame swapped there and
+ * not yet shown goes on screen (flipq.h). At the target being drawn
+ * (hle_pbd_trap), the swap that comes is one flipped (hle_pbd_scanout). The
+ * guest's thread. */
 void hle_pb_flipped(uint32_t start);
 /* Decode thread, at a software trap (its handler may flip): the bound
  * target, if drawn since the last swap, is a frame whose flip can come
@@ -166,6 +174,7 @@ void hle_pbd_cpu_display(uint32_t pa);
  * AV_OPTION_BLANK_SCREEN): the frame on screen presented again, black while
  * blanked, as every frame presented meanwhile. */
 void hle_pbd_blank(bool on);
+bool hle_pbd_blanked(void);             /* (parked: a savestate keeps it) */
 /* Any thread: guest memory [pa, pa + len) is kept for the next title (a quick
  * reboot): the decode thread writes the images over it back into it when it
  * is next idle. hle_pbd_keep_wait: until those copies are in memory (false:

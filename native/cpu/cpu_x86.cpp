@@ -3058,28 +3058,29 @@ extern "C" uint64_t nc_cpu_host_cycles(void)
     return rdtsc_now();
 }
 
-/* The guest's RDTSC's speed (nc_cpu_tsc_rate) */
-static uint64_t tsc_rate(NcCpu *cpu)
+extern "C" uint64_t nc_cpu_host_hz(void)
 {
-    const uint64_t one = tsc_ratio_q32();
-    return (cpu->frame->tsc_ratio + one / 2) / one;
+    return tsc_hz();
 }
 
-extern "C" uint64_t nc_cpu_guest_cycles(NcCpu *cpu, uint64_t at)
+extern "C" uint64_t nc_cpu_guest_tsc(NcCpu *cpu, uint64_t at)
 {
-    return (at - cpu->frame->cycle_offset) * tsc_rate(cpu);
+    const NcFrame *f = cpu->frame;
+    return (uint64_t)(((unsigned __int128)(at - f->cycle_offset) * f->tsc_ratio) >> 32);
 }
 
-extern "C" void nc_cpu_guest_cycles_set(NcCpu *cpu, uint64_t ticks)
+/* The host's ticks rounded up: the count never goes on from below it */
+extern "C" void nc_cpu_guest_tsc_set(NcCpu *cpu, uint64_t count)
 {
-    cpu->frame->cycle_offset = rdtsc_now() - ticks / tsc_rate(cpu);
+    NcFrame *f = cpu->frame;
+    f->cycle_offset = rdtsc_now() - (uint64_t)((((unsigned __int128)count << 32) + f->tsc_ratio - 1) / f->tsc_ratio);
 }
 
 extern "C" void nc_cpu_tsc_rate(NcCpu *cpu, unsigned n)
 {
-    const uint64_t c = nc_cpu_guest_cycles(cpu, rdtsc_now());
+    const uint64_t c = nc_cpu_guest_tsc(cpu, rdtsc_now());
     cpu->frame->tsc_ratio = tsc_ratio_q32() * n;
-    nc_cpu_guest_cycles_set(cpu, c);
+    nc_cpu_guest_tsc_set(cpu, c);
 }
 
 extern "C" void nc_frame_clear_interrupt(NcFrame *f)

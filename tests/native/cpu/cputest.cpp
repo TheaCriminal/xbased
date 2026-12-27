@@ -836,6 +836,20 @@ static void define_tests()
                          0xDB, 0x7B, 0x20,      /* fstp tbyte [ebx+32] */
                          0xDD, 0x5B, 0x30,      /* fstp qword [ebx+48] */
                          0xDF, 0xE0});          /* fnstsw ax */
+    {
+        Test &t = T("ffree, ffreep, fincstp", {0xDB, 0x03, 0xDB, 0x43, 0x04,                    /* fild dword [ebx], [ebx+4] */
+                                               0xDB, 0x43, 0x08, 0xDB, 0x43, 0x0C,              /* fild dword [ebx+8], [ebx+12] */
+                                               0xDF, 0xC0,              /* ffreep st0 */
+                                               0xD9, 0x73, 0x40,        /* fnstenv [ebx+64] */
+                                               0xDD, 0xC0, 0xD9, 0xF7,  /* ffree st0; fincstp */
+                                               0xDD, 0x5B, 0x10,        /* fstp qword [ebx+16] */
+                                               0xD9, 0xE8, 0xD9, 0xEE,  /* fld1; fldz */
+                                               0xDF, 0xC1,              /* ffreep st1 */
+                                               0xD9, 0xB3, 0x80, 0x00, 0x00, 0x00,      /* fnstenv [ebx+128] */
+                                               0xDF, 0xE0});            /* fnstsw ax */
+        /* the last instruction's and operand's pointers: the host's, in translated code */
+        t.ignore = {{DATA + 0x1000 + 64 + 12, 16}, {DATA + 0x1000 + 128 + 12, 16}};
+    }
     T("x87 control word, rounding", {0x66, 0xC7, 0x03, 0x7F, 0x0C,      /* mov word [ebx], 0x0C7F: chop, single precision */
                                      0xD9, 0x2B,                        /* fldcw [ebx] */
                                      0xD9, 0xE8, 0xD9, 0xEB, 0xDE, 0xF9,        /* fld1; fldpi; fdivp */

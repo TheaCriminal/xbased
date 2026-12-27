@@ -97,8 +97,9 @@ void hle_mem_mark_written(uint32_t pa, uint32_t len);
 void hle_mem_mark_landed(uint32_t pa, uint32_t len);
 /* Writes reported to [pa, pa + len)'s pages (first-write faults, host
  * writes), summed, and those of its first and last pages: a range written
- * since an earlier look has a larger sum (0: not counted, XBASED_HLE_NO_CLEAN). */
-uint64_t hle_mem_wseq_sum(uint32_t pa, uint32_t len, uint32_t *first, uint32_t *last);
+ * since an earlier look has a larger sum (0: not counted, XBASED_HLE_NO_CLEAN).
+ * each: every page's too, in order (NULL: not wanted). */
+uint64_t hle_mem_wseq_sum(uint32_t pa, uint32_t len, uint32_t *first, uint32_t *last, uint32_t *each);
 /* ... the same counted by blocks of 64 pages over the range (a coarse look:
  * unchanged, no page of it was written) */
 uint64_t hle_mem_wseq_blocks(uint32_t pa, uint32_t len);

@@ -138,7 +138,7 @@ static void *vsync_thread(void *arg)
         failed = 0;
         nc_dev_nv2a_display_vsync(now);
         if (nc_paused()) {
-            Sleep(200); /* the emulation paused: a look now and then */
+            hle_present_refresh_rest(200);  /* the emulation paused: a look now and then, but for a menu's pictures */
         }
     }
     return arg;

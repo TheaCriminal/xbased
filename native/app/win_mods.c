@@ -631,7 +631,8 @@ bool nc_win_mods_ips_fits(const char *exe_dir, int disc_fd, const char *dir, con
     return ok;
 }
 
-/* A widescreen patch on for the run: the database's, or a .jmp named so */
+/* A widescreen patch on for the run: the database's, or a .jmp or .ips
+ * named so */
 static bool g_ws_patch;
 
 bool nc_win_mods_widescreen(void)
@@ -639,8 +640,9 @@ bool nc_win_mods_widescreen(void)
     return g_ws_patch;
 }
 
-/* a .jmp patch for the widescreen picture ("... {Widescreen} (NTSC)") */
-static bool jmp_widescreen(const char *id)
+/* A patch for the widescreen picture, by its name: a .jmp's kind
+ * ("... {Widescreen} (NTSC)"), an .ips's "Widescreen 16-9". */
+static bool names_widescreen(const char *id, const char *how)
 {
     char low[MAX_PATH];
     size_t i = 0;
@@ -648,7 +650,7 @@ static bool jmp_widescreen(const char *id)
         low[i] = (char)tolower((unsigned char)id[i]);
     }
     low[i] = 0;
-    return strstr(low, "{widescreen}") != NULL;
+    return strstr(low, how) != NULL;
 }
 
 bool nc_win_mods_prepare(const char *exe_dir, int disc_fd, char **opts, int nopts)
@@ -732,7 +734,7 @@ bool nc_win_mods_prepare(const char *exe_dir, int disc_fd, char **opts, int nopt
             }
             nc_log("xbased-mods", "%s patch %s%s (%d records): %s", key, mods[i].id, mods[i].ext, recs,
                    mods[i].on ? "on" : "off (mod=<its name> turns it on)");
-            g_ws_patch |= mods[i].on && recs > 0 && jmp_widescreen(mods[i].id);
+            g_ws_patch |= mods[i].on && recs > 0 && names_widescreen(mods[i].id, "{widescreen}");
             continue;
         }
         if (mods[i].ips) {
@@ -747,6 +749,7 @@ bool nc_win_mods_prepare(const char *exe_dir, int disc_fd, char **opts, int nopt
             const int recs = ips_patches(out, disc_fd, path, mods[i].id, mods[i].on);
             nc_log("xbased-mods", "%s patch %s.ips (%d records): %s", key, mods[i].id, recs,
                    mods[i].on ? "on" : "off (mod=<its name> turns it on)");
+            g_ws_patch |= mods[i].on && recs > 0 && names_widescreen(mods[i].id, "widescreen");
             continue;
         }
         snprintf(path, sizeof(path), "%s/%s/mod.txt", mods[i].dir, mods[i].id);

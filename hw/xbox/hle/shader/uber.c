@@ -120,7 +120,7 @@ static uint32_t stage_read(const HlePshKey *k, unsigned s)
     case HLE_PST_DOT_RFLCT_SPEC_CONST:
         return other ? RAW | RFL_2D : CUBE | RFL;
     case HLE_PST_DOT_STR_3D:
-        return other ? RAW | DOT : VOL | DOT;
+        return other ? K2D | DOT : VOL | DOT;
     case HLE_PST_DPNDNT_AR:
         return !s ? K2D | ST : RAW | DEP_AR;
     case HLE_PST_DPNDNT_GB:
@@ -283,7 +283,7 @@ static const char k_vs_head[] =
     "      fogw = true; } else { uint r = ix & 15u;\n"
     "      O[r] = vec4(mk.x ? v.x : O[r].x, mk.y ? v.y : O[r].y, mk.z ? v.z : O[r].z, mk.w ? v.w : O[r].w); }\n"
     "  } else if (ty == 5u) {\n"
-    "    A0 = int(floor(v.x + 1.0 / 1024.0));\n"
+    "    A0 = int(floor(v.x + " HLE_ARL_OVER "));\n"
     "  }\n"
     "}\n";
 
@@ -354,10 +354,10 @@ static const char k_vs_tail[] =
 /* the outputs (vsh.c tail) */
 static void vs_tail(Buf *b)
 {
-    put(b, k_vs_tail, HLE_UBER_V_SPECOFF, HLE_SUBPIXEL_GLSL("scr") HLE_TEXEL_EDGE_GLSL("scr"),
+    put(b, k_vs_tail, HLE_UBER_V_SPECOFF, HLE_SUBPIXEL_GLSL("scr", "w") HLE_TEXEL_EDGE_GLSL("scr"),
         g_hle_glsl_zinv ? HLE_ZNORM_GLSL("oPos.z", "zN") HLE_ZRANGE_GLSL("zN") HLE_ZCLIP_INV_GLSL("zN", "w", "zC")
                         : HLE_ZNORM_GLSL("oPos.z", "zN") HLE_ZRANGE_GLSL("zN") HLE_ZCLIP_GLSL("zN", "w", "zC"),
-        HLE_UBER_V_WBUF | HLE_UBER_V_ZFREE,
+        HLE_UBER_V_ZFREE | HLE_UBER_V_WBUF,
         g_hle_glsl_fognan ? HLE_FOGNAN_VS_GLSL : "", g_hle_glsl_zw ? HLE_ZW_NUDGE_GLSL : "");
 }
 
@@ -692,8 +692,7 @@ static const char k_fs_head[] =
     "}\n"
     /* HLE_NEAREST_DIR_GLSL's, the stage's own */
     "vec2 ndir(uint s, vec4 t) {\n"
-    "  vec2 q = nvproj(t).xy, g = dFdx(q) + dFdy(q);\n"
-    "  return vec2(g.x < 0.0 ? -1.0 : 1.0, g.y < 0.0 ? -1.0 : 1.0);\n"
+    HLE_NEAREST_WAY_GLSL
     "}\n"
     /* psh.c sfun: the signed channels converted, then filtered */
     "vec4 sgn4(vec4 c) {\n"

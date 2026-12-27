@@ -252,8 +252,9 @@ tools\release\package_xbox.ps1 -Cert <your .pfx>
 `.github/workflows/packages.yml` builds every package but the Xbox's on GitHub's
 own machines, each on its system, with the commands above: by pushing a branch
 named `release-<version>`, or by hand from the Actions tab once it's in the
-default branch. The packages end up in the run's artifacts. The APK comes with the debug key
-and the release's is put on it afterwards (see Android above).
+default branch. The packages end up in the run's artifacts. The APK gets the release's key in
+a job of its own, which only runs in this repository's `release-*` branches. Anywhere else it
+stays with the debug key (see Android above).
 
 ## Options
 

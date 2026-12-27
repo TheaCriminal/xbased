@@ -75,13 +75,13 @@ feel like a console. You don't need a BIOS, an MCPX ROM or a hard disk image.
 
 | Platform | File | |
 |---|---|---|
-| **Windows** 10/11 (x64) | `xbased-1.4.8-windows-x64.zip` | Unzip it into any folder and run `xbased.exe`. There's nothing to install, and everything stays in that folder. |
-| **Windows** 11 (ARM64), experimental | `xbased-1.4.8-windows-arm64.zip` | The same as on x64, for computers with an ARM processor. |
-| **Linux** (x86-64) | `xbased-1.4.8-x86_64.AppImage` | Make it executable with `chmod +x` and run it. It needs Ubuntu 22.04 or newer, or any distribution of the same age. |
-| **Linux** (ARM64), experimental | `xbased-1.4.8-aarch64.AppImage` | The same as on x86-64, for ARM computers. |
-| **Mac** (Apple Silicon), experimental | `xbased-1.4.8-macos-arm64.zip` | Unzip it and move `xbased.app` to Applications. It needs macOS 13 or newer, and the [Mac guide](docs/MAC.md) shows how to open it the first time. |
-| **Android** (ARM64), experimental | `xbased-1.4.8-android-arm64.apk` | Open it on the phone or tablet to install it. It needs Android 10 or newer, and the [Android guide](docs/ANDROID.md) has the steps. On Snapdragon phones the Turnip driver is highly recommended, since with Qualcomm's own many games draw wrong. |
-| **Xbox** Series X\|S (Developer Mode) | `xbased-1.4.8-xbox-x64.appx` | Install it from your PC through the console's Device Portal. The [Xbox guide](docs/XBOX.md) has the steps. |
+| **Windows** 10/11 (x64) | `xbased-1.4.9-windows-x64.zip` | Unzip it into any folder and run `xbased.exe`. There's nothing to install, and everything stays in that folder. |
+| **Windows** 11 (ARM64), experimental | `xbased-1.4.9-windows-arm64.zip` | The same as on x64, for computers with an ARM processor. |
+| **Linux** (x86-64) | `xbased-1.4.9-x86_64.AppImage` | Make it executable with `chmod +x` and run it. It needs Ubuntu 22.04 or newer, or any distribution of the same age. |
+| **Linux** (ARM64), experimental | `xbased-1.4.9-aarch64.AppImage` | The same as on x86-64, for ARM computers. |
+| **Mac** (Apple Silicon), experimental | `xbased-1.4.9-macos-arm64.zip` | Unzip it and move `xbased.app` to Applications. It needs macOS 13 or newer, and the [Mac guide](docs/MAC.md) shows how to open it the first time. |
+| **Android** (ARM64), experimental | `xbased-1.4.9-android-arm64.apk` | Open it on the phone or tablet to install it. It needs Android 10 or newer, and the [Android guide](docs/ANDROID.md) has the steps. On Snapdragon phones the Turnip driver is highly recommended, since with Qualcomm's own many games draw wrong. |
+| **Xbox** Series X\|S (Developer Mode) | `xbased-1.4.9-xbox-x64.appx` | Install it from your PC through the console's Device Portal. The [Xbox guide](docs/XBOX.md) has the steps. |
 
 You can get them all from **[Releases](https://github.com/crazyriddler/xbased/releases/latest)**.
 
@@ -110,8 +110,8 @@ console in Developer Mode and a USB drive for your games.
   that's a multiple of 60 Hz (Settings › Video › Full screen refresh), so
   every frame stays on screen for the same time.
 - Overscan and crop hide a game's borders all round, or each edge on its
-  own, for all games or for one. What's cut stays cut, also beside a 4:3
-  picture.
+  own, for all games or for one, and the rest of the picture grows to fill
+  the screen in the shape you chose.
 - You can quit from the gamepad, and it asks you to confirm first.
 - When a new release comes out, xbased offers it as it starts and installs it
   by itself. You can turn the check off in Settings › Interface.
@@ -139,7 +139,8 @@ console in Developer Mode and a USB drive for your games.
 - Each game has its own page where you can play, load a state, change its
   settings, patches and controls, rename it, pick your own cover, hide it or
   make a **desktop shortcut** that starts it straight away. That's handy for
-  Steam and other front ends.
+  Steam and other front ends, and there are
+  [pictures for your Steam library](docs/media/steam) too.
 - It plays ISO, XISO, **CHD** images (made with `chdman createdvd` or
   `createcd`) and **CCI** images, the compressed ones Cerbios plays, split
   ones (`.1.cci`, `.2.cci`...) too.
@@ -481,6 +482,10 @@ here thanks to them.
 - **[sharkusk](https://github.com/sharkusk)** (Marcus Kellerman), who wrote the
   recompiler for ARM64 that runs the audio chip's DSP programs on the Android,
   Mac and Linux ARM64 versions.
+- **[donwayo](https://github.com/donwayo)**, who made the original Xbox's
+  controllers work on the Mac and found what slowed some games to a crawl there
+  (pull requests [#909](https://github.com/crazyriddler/xbased/pull/909) and
+  [#914](https://github.com/crazyriddler/xbased/pull/914)).
 - **[P1Login](https://github.com/P1Login)**, for testing on AMD hardware, for
   the logs and workarounds shared with other users, and for the help across
   many issues.
@@ -500,7 +505,7 @@ here thanks to them.
 
 ## Code signing policy
 
-The Windows versions up to 1.4.8 aren't signed. I've applied to get the next
+The Windows versions up to 1.4.9 aren't signed. I've applied to get the next
 ones signed. Free code signing provided by [SignPath.io](https://about.signpath.io),
 certificate by [SignPath Foundation](https://signpath.org).
 

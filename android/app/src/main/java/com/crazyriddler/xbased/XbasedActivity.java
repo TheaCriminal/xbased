@@ -1,6 +1,7 @@
 package com.crazyriddler.xbased;
 
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -58,7 +59,9 @@ public class XbasedActivity extends SDLActivity {
         /* started straight from Recents after an update: XbasedSetup's copy
          * here (the new version's mods and cheats) */
         XbasedSetup.copyAssets(this);
-        /* the display's mode before SDL's surface reads its rate */
+        /* the way the screen is held and the display's mode, before SDL's
+         * surface and its reading of the rate */
+        setOrientationBis(0, 0, false, "");
         displayPrefs();
         super.onCreate(saved);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -103,6 +106,39 @@ public class XbasedActivity extends SDLActivity {
             multicast.release();
         }
         super.onDestroy();
+    }
+
+    /** SDL's, at its window's start too: always sideways, as the setting
+     *  android.orientation says (xbased.ini's) */
+    @Override
+    public void setOrientationBis(int w, int h, boolean resizable, String hint) {
+        turnScreen(XbasedPaths.setting(this, "android.orientation", "landscape"));
+    }
+
+    private String mWay = "";
+
+    /** native (dash_settings.c), when the setting changes: landscape (the
+     *  usual way up, turned with the phone while its auto-rotate is on) or
+     *  reversed (always the other way up, #915) */
+    public boolean turnScreen(String way) {
+        final boolean back = "reversed".equals(mWay) && !"reversed".equals(way);
+        mWay = way;
+        ask(back);
+        if (back) {
+            /* with its auto-rotate off a phone leaves the screen as it is,
+             * either way up being landscape to it: the usual way first */
+            getWindow().getDecorView().postDelayed(() -> ask(false), 1000);
+        }
+        return true;
+    }
+
+    private void ask(boolean usual) {
+        try {
+            setRequestedOrientation("reversed".equals(mWay) ? ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+                    : usual ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE : ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE);
+        } catch (RuntimeException e) {
+            /* (as the phone has it) */
+        }
     }
 
     /** Before SDL reads the display (its refresh, for the frames' pace): the

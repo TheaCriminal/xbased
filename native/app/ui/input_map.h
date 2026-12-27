@@ -307,6 +307,10 @@ bool im_stick_split(Config *c);
 /* A stick's response curve as it applies (game may be NULL): its four
  * points (0..1) in out; false when it's linear. */
 bool im_stick_curve(const Config *game, const Config *global, int stick, float out[4]);
+/* How far a round stick goes on a diagonal, of its push straight: past the
+ * circle, as controllers' sticks do (im_stick). Between what one gives there
+ * (some 1.1) and the square's corners (1.41). */
+#define IM_STICK_PAST 1.2f
 /* A stick's position (x, y: -1..1, up positive) as the title gets it,
  * -1..1 on each axis: the dead zone, the shape and the range applied. */
 void im_stick(float x, float y, float deadzone, float antidz, float range, bool round, float *ox, float *oy);

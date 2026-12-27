@@ -1555,7 +1555,7 @@ static void msr(NcKernel *k, NcFrame *f, bool write, uint32_t eip)
             g_msr[i].value = v;
         }
         if (tsc_zero) {
-            nc_cpu_guest_cycles_set(k->cpu, 0);
+            nc_cpu_guest_tsc_set(k->cpu, 0);
         }
         return;
     }

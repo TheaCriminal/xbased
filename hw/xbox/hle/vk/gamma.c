@@ -67,13 +67,7 @@ static VkShaderModule module(HleShaderStage st, const char *src)
 {
     size_t n = 0;
     uint32_t *spv = hle_glsl_compile(st, src, &n);
-    if (!spv) {
-        return VK_NULL_HANDLE;
-    }
-    VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                                    .codeSize = n * 4, .pCode = spv };
-    VkShaderModule m = VK_NULL_HANDLE;
-    T.vkCreateShaderModule(g_hvk.dev, &ci, NULL, &m);
+    VkShaderModule m = hle_vk_module(spv, n);
     g_free(spv);
     return m;
 }
@@ -535,10 +529,6 @@ const char *hle_mix_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *s, HleVkS
     VkWriteDescriptorSet w = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .descriptorCount = 1,
                                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii };
     T.vkUpdateDescriptorSets(g_hvk.dev, 1, &w, 0, NULL);
-    if (d->layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
-        /* rendered by the pass before: its colours written before they are read here */
-        hle_img_barrier(cb, d->img, VK_IMAGE_ASPECT_COLOR_BIT, d->layout, d->layout);
-    }
     hle_surf_transition(cb, d, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     VkRenderingAttachmentInfo ca = {
         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = d->view, .imageLayout = d->layout,

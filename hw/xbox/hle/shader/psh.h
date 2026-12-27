@@ -175,6 +175,9 @@ typedef struct HlePshKey {
  * formulas); the XDK's text puts Cr in red and Y in green, which made that fog
  * green. From the render state HLE_RS_NV_YUV (pb/kelvin.c), not D3D's. */
 #define HLE_RS_NV_YUV 163
+/* The chip's logic operation between a draw's colour and the target's
+ * (SET_LOGIC_OP, GL's 0x1500..0x150F), else 0 (pb/kelvin.c), not D3D's */
+#define HLE_RS_NV_LOGICOP 164
 #define HLE_PSH_YUV(k) (((k)->compare >> 20) & 0x1Fu)
 #define HLE_YUV_GLSL \
     "const vec3 kYuvOff = vec3(16.0, 128.0, 128.0) / 255.0;\n" \

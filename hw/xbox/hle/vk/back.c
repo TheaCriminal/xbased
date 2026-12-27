@@ -26,6 +26,7 @@
 #include "hw/xbox/hle/vk/guest_ram.h"
 #include "hw/xbox/hle/vk/quirks.h"
 #include "hw/xbox/hle/vk/swapchain.h"
+#include "hw/xbox/hle/vk/zcheck.h"
 #include "native/core/debugopts.h"
 
 #define T (g_hvk.t)
@@ -1579,13 +1580,8 @@ static VkShaderModule mc_module(HleShaderStage st, const char *src)
 {
     size_t n = 0;
     uint32_t *spv = hle_glsl_compile(st, src, &n);
-    VkShaderModule m = VK_NULL_HANDLE;
-    if (spv) {
-        VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                                        .codeSize = n * 4, .pCode = spv };
-        T.vkCreateShaderModule(g_hvk.dev, &ci, NULL, &m);
-        g_free(spv);
-    }
+    VkShaderModule m = hle_vk_module(spv, n);
+    g_free(spv);
     return m;
 }
 
@@ -2126,7 +2122,7 @@ static void cmd_swap_present(const HleCmdSwap *c)
     }
     s_written_ns = now;
     HleVkSurf *src = hle_surf_get(c->surf);
-    int slot = hle_disp_begin_write(c->swap_id, c->value, c->movie);
+    int slot = hle_disp_begin_write(c->swap_id, c->value, c->pa, c->movie);
     if (c->black) {
         /* the TV encoder's output blanked (AV_OPTION_BLANK_SCREEN): black,
          * whatever the frame holds */
@@ -2215,7 +2211,7 @@ static bool readback_packed(const HleCmdReadback *c, VkBuffer buf, VkDeviceSize 
     VkImage img = o->img;
     VkImageLayout il = o->general ? VK_IMAGE_LAYOUT_GENERAL : o->layout;
     if (o->scale > 1) {                         /* the guest gets guest-size texels */
-        img = hle_surf_down(cb, o, il, level, layer, c->w, c->h);
+        img = hle_surf_down(cb, o, il, level, layer, c->w, c->h, c->exact != 0);
         if (!img) {
             return false;
         }
@@ -2292,7 +2288,7 @@ static void cmd_readback(const HleCmdReadback *c)
         if (s->scale > 1 || w != s->d.w || h != s->d.h) {
             /* the guest gets guest-size pixels (or the size asked for:
              * a multisampled display persisted at display size) */
-            img = hle_surf_down(cb, s, il, 0, 0, w, h);
+            img = hle_surf_down(cb, s, il, 0, 0, w, h, c->exact && w == s->d.w && h == s->d.h);
             il = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         }
         VkBufferImageCopy r = {
@@ -2542,7 +2538,9 @@ static void cmd_upload(const HleCmdUpload *c)
         if (r->x1 < 0 || r->y1 < 0 || c->x[i] < 0 || c->y[i] < 0 || w <= 0 || h <= 0) {
             continue;
         }
-        VkImage tmp = hle_surf_scratch(d->fmt, (uint32_t)w, (uint32_t)h);
+        /* (rounded up: the rows the CPU wrote are a few more or less each
+         * time, and each size is an image of its own) */
+        VkImage tmp = hle_surf_scratch(d->fmt, (uint32_t)w, ((uint32_t)h + 31) & ~31u);
         if (!tmp) {
             why = "no scratch image";
             break;
@@ -3103,6 +3101,7 @@ int hle_back_init(void)
     hle_batch_init();
     hle_disp_setup();
     hle_vk_set_ready();                 /* the window's presenter may start */
+    hle_zcheck_start();
     hle_log("xbased-hle-back", "back end started");
     return 0;
 }
@@ -3119,6 +3118,7 @@ int hle_back_start(void)
     }
     g_back.title_on = true;
     hle_quirks_title();
+    hle_zcheck_take();
     hle_disp_gamma_reset();             /* (the last run's ramp) */
     hle_draw_left_wait();
     hle_draw_title();
@@ -3225,19 +3225,23 @@ static void cmd_run_end(const HleCmdRunEnd *c)
 
 /* The process about to end (a quit, a relaunch, a state loaded): what the
  * pipeline record and cache hold since their last write (once a second, once
- * a minute) written now. On the Xbox the cache's write also keeps Dozen's
- * compiled pipeline states (vk/pcache.c); a run under a minute kept none. */
+ * a minute) written now, and what a game over already left on its way to
+ * the disk. On the Xbox the cache's write also keeps Dozen's compiled
+ * pipeline states (vk/pcache.c); a run under a minute kept none. */
+#define SAVE_WAIT_MS 5000
 void hle_back_save_caches(void)
 {
-    if (!g_back.running) {
-        return;
-    }
     const int64_t t0 = g_get_monotonic_time();
-    hle_pipe_flush(true);
-    hle_pcache_save(true);
-    hle_pcache_own_save();
-    hle_log("xbased-hle-pipe", "caches written at the end in %.0f ms",
-            (g_get_monotonic_time() - t0) / 1000.0);
+    if (g_back.running) {
+        hle_pipe_flush(true);
+        hle_pcache_save(true);
+        hle_pcache_own_save();
+    }
+    const bool all = hle_pcache_writes_wait(SAVE_WAIT_MS);
+    if (g_back.running || !all) {
+        hle_log("xbased-hle-pipe", "caches %s at the end in %.0f ms", all ? "written" : "NOT all written",
+                (g_get_monotonic_time() - t0) / 1000.0);
+    }
 }
 
 /* A commit (hle_fe_commit, its ring publish before): the event only for a

@@ -11,6 +11,7 @@
 #include "native/app/soundtracks.h"
 #include "native/app/shader_opts.h"
 #include "native/app/ui/input_map.h"
+#include "native/app/ui/rawpad.h"
 #include "native/app/ui/pointer.h"
 #include "native/app/ui/shortcut.h"
 #include "native/app/ui/sound.h"
@@ -91,7 +92,8 @@ static void pads_sync(void)
     int n = 0;
     SDL_JoystickID *ids = SDL_GetGamepads(&n);
     for (int k = 0; ids && k < n; k++) {
-        bool open = wh_is_wheel(ids[k]) || !wh_may_open(ids[k]);    /* (a wheel: wheel.c's, #556) */
+        /* (a wheel: wheel.c's, #556; one nobody has used yet: rawpad.c's) */
+        bool open = wh_is_wheel(ids[k]) || rp_waits(ids[k]) || !wh_may_open(ids[k]);
         for (int i = 0; i < 8 && !open; i++) {
             open = g_pads[i] && SDL_GetGamepadID(g_pads[i]) == ids[k];
         }
@@ -108,6 +110,7 @@ static void pads_sync(void)
     }
     SDL_free(ids);
     wh_sync();
+    rp_look();
 }
 
 SDL_Gamepad *dash_active_pad(void)
@@ -127,7 +130,7 @@ SDL_Gamepad *dash_active_pad(void)
     SDL_JoystickID *ids = SDL_GetGamepads(&n);
     SDL_Gamepad *g = NULL;
     for (int k = 0; k < n && !g; k++) {
-        g = wh_is_wheel(ids[k]) ? NULL : SDL_OpenGamepad(ids[k]);
+        g = wh_is_wheel(ids[k]) || rp_waits(ids[k]) ? NULL : SDL_OpenGamepad(ids[k]);
     }
     SDL_free(ids);
     if (g) {
@@ -858,6 +861,7 @@ static void poll_input(void)
     touch_menus_sync();
 #endif
     im_set_face(&D.global);
+    rp_tick();
     SDL_Event e;
     for (;;) {
         /* one key and one text a frame: a second waits in the queue for the
@@ -1171,10 +1175,12 @@ static void poll_input(void)
         case SDL_EVENT_JOYSTICK_ADDED:
         case SDL_EVENT_JOYSTICK_REMOVED:
             wh_sync();      /* a wheel plugged in or out (#556) */
+            rp_look();
             break;
         case SDL_EVENT_GAMEPAD_ADDED:
             {
-                bool open = wh_is_wheel(e.gdevice.which);  /* (opened already by pads_sync; a wheel wheel.c's) */
+                /* (opened already by pads_sync; a wheel wheel.c's; one nobody has used yet rawpad.c's) */
+                bool open = wh_is_wheel(e.gdevice.which) || rp_waits(e.gdevice.which);
                 for (int i = 0; i < 8 && !open; i++) {
                     open = g_pads[i] && SDL_GetGamepadID(g_pads[i]) == e.gdevice.which;
                 }
@@ -1439,6 +1445,10 @@ static void auto_poll(void)
             }
         } else if (!strncmp(line, "VWHEEL ", 7)) {
             nc_auto_vwheel(line + 7);   /* (the virtual wheel, win_auto.c's) */
+#ifdef XBASED_DEVCTL
+        } else if (!strncmp(line, "VJOY ", 5)) {
+            nc_auto_vjoy(line + 5);     /* (a joystick without a gamepad mapping) */
+#endif
         } else if (!strncmp(line, "PADBTN ", 7)) {
             /* "PADBTN <SDL button number> <1|0>": a button of the virtual
              * gamepad the game plugged in (its "VPAD"), from the menu */
@@ -2263,7 +2273,8 @@ static const struct {
 #ifdef __ANDROID__
     {S_TOUCH_PAD, S_H_TOUCH_PAD, HELP_ON_RESUME}, {S_TOUCH_OPACITY, S_H_TOUCH_OPACITY, HELP_ON_RESUME},
     {S_TOUCH_STICKS, S_H_TOUCH_STICKS, HELP_ON_RESUME},
-    {S_TOUCH_VIBRATE, S_H_TOUCH_VIBRATE, HELP_ON_RESUME}, {S_PHONE_REFRESH, S_H_PHONE_REFRESH, HELP_NEXT_START},
+    {S_TOUCH_VIBRATE, S_H_TOUCH_VIBRATE, HELP_ON_RESUME}, {S_PHONE_TURN, S_H_PHONE_TURN, HELP_NOW},
+    {S_PHONE_REFRESH, S_H_PHONE_REFRESH, HELP_NEXT_START},
     {S_PHONE_SUSTAINED, S_H_PHONE_SUSTAINED, HELP_NEXT_START},
     {S_GPU_DRIVER, S_H_GPU_DRIVER, HELP_NEXT_START},
 #endif
@@ -2905,6 +2916,20 @@ bool dash_bootanim_find(const char *hdd, char *xpath, size_t n)
     return false;
 }
 
+/* Into the game: the transition, its picture and its sound; with the
+ * transitions off at once, once the press has sounded (snd_finish) */
+static void go_start(void)
+{
+    g_go.back = 0;
+    if (!cfg_bool(&D.global, "ui.fx", true)) {
+        go_game();
+        return;
+    }
+    snd_play(SND_LAUNCH);
+    g_go.on = true;
+    g_go.t0 = -1;
+}
+
 void dash_open_xbox_dashboard(void)
 {
     if (g_go.on) {
@@ -2919,15 +2944,7 @@ void dash_open_xbox_dashboard(void)
     g_go.game[0] = 0;       /* no game's time */
     g_go.has_extra = true;
     snprintf(g_go.extra, sizeof(g_go.extra), "dash");
-    snd_play(SND_LAUNCH);
-    g_go.back = 0;
-    if (!cfg_bool(&D.global, "ui.fx", true)) {
-        SDL_Delay(400);
-        go_game();
-        return;
-    }
-    g_go.on = true;
-    g_go.t0 = -1;
+    go_start();
 }
 
 void launch_game(LibGame *g, const char *extra)
@@ -2941,15 +2958,7 @@ void launch_game(LibGame *g, const char *extra)
     snprintf(g_go.game, sizeof(g_go.game), "%s", g->g.path);
     g_go.has_extra = extra != NULL;
     snprintf(g_go.extra, sizeof(g_go.extra), "%s", extra ? extra : "");
-    snd_play(SND_LAUNCH);
-    g_go.back = 0;
-    if (!cfg_bool(&D.global, "ui.fx", true)) {
-        SDL_Delay(400);         /* the launch's sound, then the game */
-        go_game();
-        return;
-    }
-    g_go.on = true;
-    g_go.t0 = -1;
+    go_start();
 }
 
 /* A game by its disc's path, from elsewhere (another xbased started with
@@ -2964,14 +2973,7 @@ static void launch_path(const char *path, const char *opts)
     snprintf(g_go.game, sizeof(g_go.game), "%s", path);     /* (its time played, if the library has it) */
     g_go.has_extra = opts && opts[0];
     snprintf(g_go.extra, sizeof(g_go.extra), "%s", opts ? opts : "");
-    snd_play(SND_LAUNCH);
-    g_go.back = 0;
-    if (!cfg_bool(&D.global, "ui.fx", true)) {
-        go_game();
-        return;
-    }
-    g_go.on = true;
-    g_go.t0 = -1;
+    go_start();
 }
 
 /* the window to the front, out of the taskbar if it was minimized */
@@ -5488,7 +5490,7 @@ int dash_run(SDL_Window *win, const char *exe)
     }
     if (g_go.go) {
         /* into the game: the dashboard kept for its end (dash_back); the
-         * launch's sound heard to its end first */
+         * last sound heard to its end first */
         snd_finish(600);
         snd_shutdown();
         pad_forget();

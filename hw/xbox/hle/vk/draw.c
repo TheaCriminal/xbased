@@ -41,6 +41,7 @@ static uint64_t g_dc_build_ns;          /* the render thread's pipeline builds s
 #include "hw/xbox/hle/vk/pcache.h"
 #include "hw/xbox/hle/vk/swapchain.h"
 #include "hw/xbox/hle/vk/pipeasync.h"
+#include "hw/xbox/hle/vk/zcheck.h"
 #include "native/core/debugopts.h"
 
 #define T (g_hvk.t)
@@ -1562,20 +1563,18 @@ void hle_draw_rs_brief(uint32_t out[9])
 }
 
 /*
- * EQUAL passes that do not write test LESSEQUAL toward the eye over a
- * W-buffer (eq_band in hle_draw_cmd_draw), which also passes every fragment
- * in front of the stored depth; over a Z-buffer they stay EQUAL. Chaos
- * Theory draws its foliage's depth alpha-tested, then its colour over it
- * EQUAL with the alpha test off: with the one-sided test the whole cards
- * passed over the sky and terrain behind the leaves, grey quads (Halo's
- * distant trees the same). Under HLE_QUIRK_EQ_DEPTH_STEP (Turnip, whose
- * EQUAL misses by a step over a Z-buffer too) these Z-buffer passes test a
- * step toward the eye and their shaders read the stored depth (an input
- * attachment) and discard what is more than a few steps in front of it.
- * Programs and FF draws on D24 / D16 buffers without W-buffering or a
- * polygon offset (gl_FragCoord.z is the depth without them), made to be
- * read so (HleVkSurf.zin); -eq_depth_step (debug.xbased.quirks) leaves the
- * one-sided test.
+ * EQUAL passes that do not write, on a driver whose two programs give one
+ * surface depths a step apart (HLE_QUIRK_EQ_DEPTH_STEP: Turnip): they test
+ * LESSEQUAL a little toward the eye (eq_band in hle_draw_cmd_draw), which
+ * alone passes every fragment in front of the stored depth too. Chaos Theory
+ * draws its foliage's depth alpha-tested, then its colour over it EQUAL with
+ * the alpha test off: with that one-sided test the whole cards passed over
+ * the sky and terrain behind the leaves, grey quads (Halo's distant trees the
+ * same, and over a W-buffer Shrek's plants, #919). So their shaders read the
+ * stored depth (an input attachment) and discard what is further in front of
+ * it than that. Programs and FF draws on D24 / D16 buffers without a polygon
+ * offset, made to be read so (HleVkSurf.zin); -eq_depth_step
+ * (debug.xbased.quirks) leaves EQUAL as it is.
  */
 /* New at each hle_draw_psframe_poll that reads the properties (every 3
  * swaps): the draw path reads its own (skipvsh, vtok, psdbg) at its next draw */
@@ -1586,7 +1585,7 @@ unsigned hle_draw_zeq(const HleCmdDraw *c, uint32_t ds_id)
 {
     const uint32_t *rs = g_dr.st.rs;
     if (!g_hvk.caps.fbfetch || !g_dr.st_valid || !hle_quirk(HLE_QUIRK_EQ_DEPTH_STEP) || !ds_id ||
-        rs[RS_ZENABLE] != 1 || rs[RS_ZWRITEENABLE] || rs[RS_ZFUNC] != 0x202 ||
+        !rs[RS_ZENABLE] || rs[RS_ZWRITEENABLE] || rs[RS_ZFUNC] != 0x202 ||
         rs[RS_SOLIDOFFSETENABLE] || c->prim < VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) {
         return 0;
     }
@@ -2205,9 +2204,13 @@ void hle_draw_zsnap_end(void)
  * target as a smaller texture (part_of_target: Prince of Persia: The Two
  * Thrones shrinking its frame in place) keeps the copy. Riddick's reads
  * differ only on the seams between a draw's triangles (some 400 of 3.7
- * million pixels at 2x); The Two Thrones' full-screen blur of what is near
- * the camera reads neighbours it writes and comes out a little other than
- * with the copy.
+ * million pixels at 2x). A filter's taps (two or more stages of one quad:
+ * HleCmdDraw taps) read round each pixel what the same quad writes, and keep
+ * the copy too. Superman Returns blurs its scene in place as it flies fast,
+ * a 256 x 256 target read by four stages, each nearer its middle: some GPUs,
+ * drawing in blocks, had read pixels of the blocks drawn before, and the
+ * picture broke along straight lines at three quarters of its width and
+ * height (#473). (The console, pixel by pixel, smears that corner's rows.)
  */
 bool hle_draw_loop_ok(const HleCmdDraw *c, uint32_t rt_id)
 {
@@ -2215,7 +2218,7 @@ bool hle_draw_loop_ok(const HleCmdDraw *c, uint32_t rt_id)
         return false;
     }
     for (unsigned st = 0; st < HLE_TSS_STAGES; st++) {
-        if (c->tex[st] == rt_id && part_of_target(c, st, rt_id)) {
+        if (c->tex[st] == rt_id && ((c->taps >> st & 1) || part_of_target(c, st, rt_id))) {
             return false;
         }
     }
@@ -2625,10 +2628,7 @@ static VkShaderModule module(HleShaderStage stage, const char *src, bool cache_o
 #if XBASED_DIAG
     spv = cold_spv(spv, &nw);
 #endif
-    VkShaderModuleCreateInfo mci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                                     .codeSize = nw * 4, .pCode = spv };
-    VkShaderModule m = VK_NULL_HANDLE;
-    T.vkCreateShaderModule(g_hvk.dev, &mci, NULL, &m);
+    VkShaderModule m = hle_vk_module(spv, nw);
     g_free(spv);
     return m;
 }
@@ -2753,7 +2753,7 @@ typedef struct PipeKey {
     uint32_t was_vs[11];                /* 0 always: a vertex stage's key there was once, its
                                            place kept for the records made with it */
     HleFfPsKey ps;
-    uint32_t blend_en, src, dst, op, wmask;
+    uint32_t blend_en, src, dst, op, wmask;     /* (op with the blending off: a logic operation, LOGIC_OP) */
     uint32_t cfmt, dfmt;
     uint32_t topo_class;                /* bits 0-7: points, lines, triangles; 8-9: a
                                            triangle's polygon mode (0 fill, 1 line, 2
@@ -2770,6 +2770,10 @@ typedef struct PipeKey {
     /* After it, 8-aligned: there only without extended dynamic state */
     DsKey ds;
 } PipeKey;
+
+/* The chip's logic operation in the blending's place (HLE_RS_NV_LOGICOP), GL's
+ * number and so Vulkan's order: VK_LOGIC_OP_CLEAR 0x1500 .. VK_LOGIC_OP_SET */
+#define LOGIC_OP(k) (!(k)->blend_en && ((k)->op & ~0xFu) == 0x1500u)
 
 /* (topo_class) lines wider than a pixel made rectangles (line_quads) */
 #define LINE_QUADS 0x400u
@@ -5586,6 +5590,7 @@ static HlePbResult pipeline_build_now(const void *key, const uint32_t *tok, uint
             .alphaBlendOp = blend_op(k->op), .colorWriteMask = k->wmask & 0xF };
         VkPipelineColorBlendStateCreateInfo cb = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+            .logicOpEnable = LOGIC_OP(k), .logicOp = LOGIC_OP(k) ? (VkLogicOp)(k->op & 0xF) : VK_LOGIC_OP_COPY,
             .attachmentCount = k->cfmt ? 1 : 0, .pAttachments = &ba };
         VkDynamicState dyn[] = {
             VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_CULL_MODE,
@@ -5705,12 +5710,13 @@ static HlePbResult pipeline_build_now(const void *key, const uint32_t *tok, uint
             rk.cons = rs.pNext != NULL;     /* (no conservative raster nor W-mode key here: 0) */
             rk.lw = rs.lineWidth;
             rk.gs = gs_hash;
-            struct { VkPipelineColorBlendAttachmentState ba; uint32_t n, cf, df; } ok;
+            struct { VkPipelineColorBlendAttachmentState ba; uint32_t n, cf, df, lop; } ok;
             memset(&ok, 0, sizeof(ok));
             ok.ba = ba;
             ok.n = cb.attachmentCount;
             ok.cf = (uint32_t)cf;
             ok.df = (uint32_t)df;
+            ok.lop = LOGIC_OP(k) ? k->op : 0;
             /* (the stages' modules made as their parts are: mods_make) */
 #ifdef XBASED_DOZEN
             const VkPipelineShaderStageCreateInfo pre_st[2] = { st[0], st[1] };
@@ -6805,13 +6811,16 @@ typedef struct DcDraw {
     uint32_t rt, rt_xfmt, rt_w, rt_h, rt_scale, ds, ds_xfmt;
     uint32_t tex[4], tex_xfmt[4], tex_w[4], tex_h[4], tex_lv[4], tex_kind[4];
     uint32_t zen, zfunc, zwrite, aten, afunc, aref, ablend, src, dst, bop, cwrite, cull, sten, sfunc, fog;
-    uint32_t wbuf, dither;
+    uint32_t wbuf, dither, zclamp;
+    float zmin, zmax;
+    float zofs[2];                          /* the title's polygon offset (its constant, its slope) */
 } DcDraw;
 
 static struct {
     /* the request (any thread: published by req_gen, then read here) */
     char req_path[512];
     int req_detail;
+    FILE *geo;                  /* detail DC_GEOMETRY: every draw's vertices, open while the frame is recorded */
     uint32_t req_gen, seen_gen;
     char skip_spec[512];
     uint32_t skip_gen, skip_seen;
@@ -6984,9 +6993,16 @@ static void dc_rec(const HleCmdDraw *c, uint32_t rt_id, uint32_t ds_id, unsigned
         d->sten = s->rs[RS_STENCILENABLE];
         d->sfunc = s->rs[RS_STENCILFUNC];
         d->fog = s->rs[RS_FOGENABLE];
+        if (s->rs[RS_SOLIDOFFSETENABLE]) {
+            memcpy(&d->zofs[0], &s->rs[RS_ZOFFSET], 4);
+            memcpy(&d->zofs[1], &s->rs[RS_ZSLOPESCALE], 4);
+        }
     }
     if (k) {
         d->wbuf = k->vk.wbuf;
+        d->zclamp = s->zclamp;
+        d->zmin = c->zmin;
+        d->zmax = c->zmax;
         d->dither = k->pk.dither;
     }
 }
@@ -7070,6 +7086,40 @@ static void dc_detail(const HleCmdDraw *c, const PipeKey *k, const HleCmdViewpor
     t_devtexts = NULL;
 }
 
+/* Detail DC_GEOMETRY: every draw's constants and vertices as they are, one
+ * after another in PATH.geo, for a script that works the positions and the
+ * depths out itself (tools/dev/geometry.py) */
+#define DC_GEOMETRY 1000000
+
+static void dc_geometry(const HleCmdDraw *c)
+{
+    if (!g_dc.geo) {
+        return;
+    }
+    const uint32_t *rs = g_dr.st.rs;
+    uint32_t h[64] = { 0x4F454744u /* "DGEO" */, g_dc.idx - 1, c->prim, c->count, (uint32_t)(c->vsh >> 32),
+                       (uint32_t)c->vsh, c->nbind, c->tex[0], rs[RS_ZENABLE], rs[RS_ZFUNC], rs[RS_ZWRITEENABLE],
+                       rs[RS_ALPHATESTENABLE], rs[RS_ALPHAFUNC], rs[RS_ALPHAREF], rs[RS_ALPHABLENDENABLE],
+                       rs[RS_CULLMODE] };
+    for (unsigned a = 0; a < HLE_DRAW_ATTRS; a++) {
+        h[16 + a] = c->attr[a];
+    }
+    for (unsigned b = 0; b < c->nbind && b < HLE_DRAW_MAX_BIND; b++) {
+        h[32 + b] = c->bind_stride[b];
+    }
+    fwrite(h, sizeof(h), 1, g_dc.geo);
+    fwrite(g_harena.map + c->consts_off, 16, 192, g_dc.geo);
+    const uint16_t *ix = c->ib_off != UINT32_MAX ? (const uint16_t *)(g_harena.map + c->ib_off) : NULL;
+    for (unsigned b = 0; b < c->nbind && b < HLE_DRAW_MAX_BIND; b++) {
+        for (uint32_t i = 0; i < c->count; i++) {
+            const uint64_t o = c->bind_off[b] + (uint64_t)(ix ? ix[i] : i) * c->bind_stride[b];
+            static const uint8_t none[256];
+            const bool in = o + c->bind_stride[b] <= g_harena.alloc.size && c->bind_stride[b] <= sizeof(none);
+            fwrite(in ? (const uint8_t *)g_harena.map + o : none, 1, MIN(c->bind_stride[b], sizeof(none)), g_dc.geo);
+        }
+    }
+}
+
 /* (back.c, each swap) the frame captured written, the next armed, the
  * skips taken */
 /* The per-frame record: a row a swap */
@@ -7120,6 +7170,10 @@ void hle_draw_devcap_swap(uint64_t swap)
     g_dc.cur_interp = g_dc.cur_pending = g_dc.cur_dropped = 0;
     if (g_dc.on) {
         g_dc.on = false;
+        if (g_dc.geo) {
+            fclose(g_dc.geo);
+            g_dc.geo = NULL;
+        }
         char tmp[600];
         snprintf(tmp, sizeof(tmp), "%s.tmp", g_dc.path);
         FILE *f = fopen(tmp, "w");
@@ -7148,9 +7202,16 @@ void hle_draw_devcap_swap(uint64_t swap)
                     }
                 }
                 fprintf(f, "],\"z\":[%u,%u,%u],\"atest\":[%u,%u,%u],\"blend\":[%u,%u,%u,%u],\"cwrite\":\"0x%x\","
-                        "\"cull\":%u,\"stencil\":[%u,%u],\"fog\":%u,\"wbuf\":%u,\"dither\":%u}",
+                        "\"cull\":%u,\"stencil\":[%u,%u],\"fog\":%u,\"wbuf\":%u,\"dither\":%u",
                         d->zen, d->zfunc, d->zwrite, d->aten, d->afunc, d->aref, d->ablend, d->src, d->dst,
                         d->bop, d->cwrite, d->cull, d->sten, d->sfunc, d->fog, d->wbuf, d->dither);
+                if (isfinite(d->zofs[0]) && isfinite(d->zofs[1]) && (d->zofs[0] || d->zofs[1])) {
+                    fprintf(f, ",\"offset\":[%g,%g]", d->zofs[0], d->zofs[1]);
+                }
+                if (isfinite(d->zmin) && isfinite(d->zmax)) {
+                    fprintf(f, ",\"clip\":[%u,%g,%g]", d->zclamp, d->zmin, d->zmax);
+                }
+                fprintf(f, "}");
             }
             fprintf(f, "\n]}\n");
             fclose(f);
@@ -7169,6 +7230,11 @@ void hle_draw_devcap_swap(uint64_t swap)
         snprintf(g_dc.path, sizeof(g_dc.path), "%s", g_dc.req_path);
         g_dc.detail = g_dc.req_detail;
         g_dc.detail_hit = false;
+        if (g_dc.detail == DC_GEOMETRY) {
+            char p[600];
+            snprintf(p, sizeof(p), "%s.geo", g_dc.path);
+            g_dc.geo = fopen(p, "wb");
+        }
         g_dc.stn_seen = 0;
         g_dc.on = true;
         g_dc.n = 0;
@@ -7567,7 +7633,8 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
             pc.tex[st] = stage_slot(c, st, rt_id, &pc.flags) |
                          sampler_index(tss, stage_lod_down(c, st, rt_id), shadow_fmt(c->tex[st]) == 2,
                                        (vec >> st) & 1) << 16 |
-                         tex_nearest(s->tss[st]);
+                         tex_nearest(s->tss[st]) |
+                         (c->taps & HLE_DRAW_SOFT(st) ? 2u << HLE_TEX_CONV_SHIFT : 0);
         }
         k.psh = 1;
         hle_psh_key(s->rs, &k.pk);
@@ -7715,6 +7782,7 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
             const bool v = (k.pk.vol >> st) & 1;
             const bool sh = (k.pk.shadow >> st) & 1;
             const bool samp2d = m == HLE_PST_DOT_ST || m == HLE_PST_BRDF || m == HLE_PST_DOT_ZW ||
+                                (m == HLE_PST_DOT_STR_3D && HLE_PSH_TKIND(&k.pk, st)) ||
                                 m > HLE_PST_DOT_RFLCT_SPEC_CONST ||
                                 ((m == HLE_PST_PROJECT2D || m == HLE_PST_BUMPENVMAP ||
                                   m == HLE_PST_BUMPENVMAP_LUM) && !v) ||
@@ -7894,12 +7962,26 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
     k.src = s->rs[RS_SRCBLEND];
     k.dst = s->rs[RS_DESTBLEND];
     k.op = s->rs[RS_BLENDOP];
+    const uint32_t lop = s->rs[HLE_RS_NV_LOGICOP];
+    if (lop) {
+        /* (a GPU without them writes the draw's colour. No title known asks for
+         * another than COPY and NOOP: a log tells of one that does) */
+        k.op = g_hvk.caps.logic_op ? lop : 0x8006;
+        k.src = k.dst = 0;
+        HLE_RUN_STATIC(uint32_t, s_told, 0)
+        if (!(s_told >> (lop & 15) & 1)) {
+            s_told |= 1u << (lop & 15);
+            hle_log("xbased-hle-back", "logic operation %x%s", lop,
+                    g_hvk.caps.logic_op ? "" : ": not this GPU's, the draw's colour written");
+        }
+    }
     /* A target whose format has no alpha of its own (X8R8G8B8, X1R5G5B5:
      * the bits are forced) blends as if its alpha were 1; its image has an
      * alpha channel here, holding whatever the draws put out. Dinosaur
      * Hunting composites its smoke by the destination's alpha into such a
-     * target (black blots on the water). */
-    if (k.blend_en && rt && (rt->d.xfmt == HLE_XFMT_X8R8G8B8 || rt->d.xfmt == HLE_XFMT_LIN_X8R8G8B8 ||
+     * target (black blots on the water). Bound so over an image that has one
+     * (rt_xa), it is left out of the write too. */
+    if (k.blend_en && rt && (c->rt_xa || rt->d.xfmt == HLE_XFMT_X8R8G8B8 || rt->d.xfmt == HLE_XFMT_LIN_X8R8G8B8 ||
                              rt->d.xfmt == HLE_XFMT_X1R5G5B5 || rt->d.xfmt == HLE_XFMT_LIN_X1R5G5B5)) {
         k.src = hle_kv_blend_factor_forced_alpha(k.src);
         k.dst = hle_kv_blend_factor_forced_alpha(k.dst);
@@ -7957,7 +8039,7 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
     k.wmask = ((cw >> 16) & 1 ? (bgra ? VK_COLOR_COMPONENT_B_BIT : VK_COLOR_COMPONENT_R_BIT) : 0) |
               ((cw >> 8) & 1 ? VK_COLOR_COMPONENT_G_BIT : 0) |
               (cw & 1 ? (bgra ? VK_COLOR_COMPONENT_R_BIT : VK_COLOR_COMPONENT_B_BIT) : 0) |
-              ((cw >> 24) & 1 ? VK_COLOR_COMPONENT_A_BIT : 0) |
+              ((cw >> 24) & 1 && !c->rt_xa ? VK_COLOR_COMPONENT_A_BIT : 0) |
               (g_loop_rt && g_loop_rt == rt_id ? HLE_WMASK_LOOP : 0);
     k.cfmt = rt ? rt->fmt : 0;
     k.dfmt = ds ? ds->fmt : 0;
@@ -8024,8 +8106,9 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
     bool wbuf = ds && s->rs[RS_ZENABLE] == 2 && !(dbgf & 8) && !hle_quirk(HLE_QUIRK_NO_WBUF);
     /* NV2A ZCLAMP_EN CLAMP: depth past the near and far planes is clamped to
      * them instead of clipping the primitive (MechAssault 2's sky, drawn past
-     * the far plane, was black): the rasterizer's depth clamp */
-    bool zclamp = ds && s->rs[RS_ZENABLE] != 0 && s->zclamp;
+     * the far plane, was black): the rasterizer's depth clamp. Under
+     * W-buffering nothing is clipped, clamp or not (ff.h HLE_WBUF_STORE_GLSL) */
+    const bool zclamp = ds && s->rs[RS_ZENABLE] != 0 && !wbuf && s->zclamp;
     /* a program's single depth (c->zconst): the depth range's, its z clips
      * nothing. A depth offset on it goes into that depth on an integer
      * buffer (zcv, below): the polygon's slope is nothing with every vertex
@@ -8134,42 +8217,46 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
         zslope = zofs = 0.0f;
         bias = false;
     }
-    /* Passes that test without writing (LESSEQUAL / GREATEREQUAL) redraw
+    /* Passes that test without writing (LESSEQUAL, GREATEREQUAL, EQUAL) redraw
      * surfaces already in the depth buffer. The NV2A gives the same program
-     * math the same depth on every pass, and so do NVIDIA's and AMD's GPUs
-     * (HleCaps.zinv's: the same triangles drawn twice, their corners in any
-     * order, had no pixel of the second pass behind the first's). Such a pass
-     * lands on exactly the pixels where its surface is the one in front, and
-     * nothing is added to its depth there. A step or more toward the eye puts
-     * it on what lies that near in front of the surface as well: Prince of
-     * Persia: The Sands of Time draws its walls again for the shade on them,
-     * and the far windows, a few steps in front of the wall, were shaded
-     * twice, with one step now and then as the camera moved (#483), with
-     * sixteen always; Sonic Heroes' platforms had their shine on the stars
-     * painted over them too.
-     * On other GPUs, not measured, two passes can come out a few steps apart,
-     * and the second fails in hatched rows (Fable's terrain layers over its
-     * depth prepass): sixteen steps of a 24-bit or float buffer absorb it, one
-     * of a 16-bit buffer, whose step is 256 of those. Not for a shadow
-     * volume's faces, which are no redraw: Shenmue II's start a little behind
-     * the walls that cast them, and sixteen steps (thirty-two on NVIDIA's,
-     * which counts a constant twice over a 24-bit buffer) laid them on those
-     * walls, in stripes that moved with the camera (#562).
-     * Over a W-buffer the pixel stage computes each pass's depth itself, and
-     * the steps stay on all of them: they are even along the distance there,
-     * a hair at any of them, where a far Z step is a hand or more.
-     * EQUAL without writing is the same redraw, and its miss goes both ways:
-     * Halo 2's shadow mask redraws the receivers with EQUAL over a W-buffer,
-     * and on AMD its depth lands a little in front of or behind the base
-     * pass's, the mask failing in speckles and bands that come and go each
-     * frame (#319, the soldiers' shadows on the ROG Ally). It is tested as
-     * LESSEQUAL with the same steps toward the eye: what is in front by more
-     * than that still hides the pass. Only over a W-buffer, where the pixel
-     * stage computes each pass's depth itself: over a Z-buffer the redraw
-     * gets the base pass's depth, and a one-sided test lets through what is
-     * in front of the stored depth. Halo's fog over the distant trees' cards
-     * (EQUAL with no alpha test, over a base pass that alpha-tested them)
-     * then covered each whole card in fog colour.
+     * math the same depth on every pass, and so do NVIDIA's, AMD's and the
+     * Xbox Series X's GPUs: such a pass lands on exactly the pixels where its
+     * surface is the one in front, and nothing is added to its depth. A step
+     * or more toward the eye puts it on what lies that near in front of the
+     * surface as well: Prince of Persia: The Sands of Time draws its walls
+     * again for the shade on them, and the far windows, a few steps in front
+     * of the wall, were shaded twice, with one step now and then as the camera
+     * moved (#483), with sixteen always; Sonic Heroes' platforms had their
+     * shine on the stars painted over them too.
+     * Where two passes come out a step or more apart, the second fails in
+     * hatched rows (Fable's terrain layers over its depth prepass, on phones),
+     * and it gets the fewest steps of a 24-bit or float buffer that absorb it,
+     * with a small part of the slope: HleCaps.zsteps, which every GPU is asked
+     * for as xbased starts (vk/zcheck.h), 0 for most. One of a 16-bit buffer,
+     * whose step is 256 of those. Not for a shadow volume's faces, which are
+     * no redraw: Shenmue II's start a little behind the walls that cast them,
+     * and sixteen steps laid them on those walls, in stripes that moved with
+     * the camera (#562).
+     * Over a W-buffer, whose depths the pixel stage makes, it is the same
+     * with a question of its own (HleCaps.w_repeats). Where they come apart,
+     * two steps, a part of the distance (a float's last bits, sixteen steps
+     * at the far end) and a part of the slope (two places of the rasterizer's
+     * grid). No more than that: sixteen steps, as up to 1.4.8, are
+     * millimetres right before the eye, and reached the inside of Morpheus'
+     * lips in The Matrix: Path of Neo, which draws its faces' normals over
+     * their depth with EQUAL: a pale band and spots about his mouth (#924).
+     * EQUAL then fails on both sides of the first pass's depth, and such a
+     * GPU has it as LESSEQUAL with those steps. That lets through whatever is
+     * in front of the depth stored, which a title may count on being left
+     * out: Shrek draws its world's normals again with EQUAL and no alpha test
+     * over a pass that had one, and the whole cards of the leaves came
+     * through, rectangles on the ground beside each plant (#919); where the
+     * depth can be read, the shader leaves that out (hle_draw_zeq). From 1.4.0
+     * to 1.4.8 every GPU had it so, for the soldiers' shadows of Halo 2 that
+     * flickered on AMD (#319), whose cause was the near plane (ff.h
+     * HLE_WBUF_STORE_GLSL). Never over a Z-buffer: Halo's fog over the distant
+     * trees' cards (EQUAL with no alpha test, over a base pass that
+     * alpha-tested them) covered each whole card in fog colour.
      * HLE_QUIRK_EQ_DEPTH_STEP (Turnip: two programs with the same position
      * math a step apart in different command buffers, Halo's lighting
      * passes flashing unlit): an EQUAL pass whose depth buffer back.c bound
@@ -8177,26 +8264,28 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
      * bind) tests one step toward the eye, as the quirk had it, and its
      * shader discards what is more than a few steps in front.
      * A W-buffer of a float format holds the distance itself, its steps a
-     * part of it: one there, and as that part (zrel). Sixteen units brought
+     * part of it: there it is one, as that part (zrel). Sixteen units brought
      * Group S Challenge's harbour 25 metres nearer (F16, 512 the far plane):
      * the water covered Monaco's road, its barriers and the crossing on it,
      * and the tyres' smoke came through the cars (#462). */
     const unsigned zeq = g_dry ? hle_draw_zeq(c, ds_id) : g_hle_zeq;
     bool eq_band = false;
-    const bool wfloat = wbuf && !zcint;
+    const bool wfloat = wbuf && !zcint, wapart = wbuf && !g_hvk.caps.w_repeats;
+    const bool f16 = wfloat && (ds->d.xfmt == HLE_XFMT_F16 || ds->d.xfmt == HLE_XFMT_LIN_F16);
     float zrel = 0.0f;
-    const bool redraw = s->rs[RS_ZFUNC] == 0x202 ? wbuf || zeq :
+    const bool redraw = s->rs[RS_ZFUNC] == 0x202 ? wapart || zeq :
                         (s->rs[RS_ZFUNC] == 0x203 || s->rs[RS_ZFUNC] == 0x206) &&
-                            (wbuf || !(g_hvk.caps.zinv || volume_faces(s)));
+                            (wbuf ? wapart : g_hvk.caps.zsteps && !volume_faces(s));
     if (zt && tri && !(dbgf & 4) && !s->rs[RS_ZWRITEENABLE] && redraw) {
         const bool d16 = ds->d.xfmt == HLE_XFMT_D16 || ds->d.xfmt == HLE_XFMT_LIN_D16;
-        const float steps = d16 || (zeq && s->rs[RS_ZFUNC] == 0x202) ? 1.0f : 16.0f;
+        const float away = s->rs[RS_ZFUNC] == 0x206 ? 1.0f : -1.0f;     /* toward the eye */
+        const float steps = d16 ? 1.0f : wbuf ? 2.0f : zeq && s->rs[RS_ZFUNC] == 0x202 ? 1.0f :
+                            (float)g_hvk.caps.zsteps;
         eq_band = s->rs[RS_ZFUNC] == 0x202;
         zslope = bias ? zslope : 0.0f;
         zofs = bias ? zofs : 0.0f;
         if (wfloat) {
-            zrel = ds->d.xfmt == HLE_XFMT_F16 || ds->d.xfmt == HLE_XFMT_LIN_F16 ? 0x1p-12f : 0x1p-16f;
-            zrel = s->rs[RS_ZFUNC] == 0x206 ? zrel : -zrel;
+            zrel = away * (f16 ? 0x1p-12f : 0x1p-16f);
             HLE_RUN_STATIC(bool, said, 0)
             if (!said) {
                 said = true;
@@ -8204,7 +8293,13 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
                         ds->d.xfmt);
             }
         } else {
-            zofs += s->rs[RS_ZFUNC] == 0x206 ? steps : -steps;
+            zofs += away * steps;
+            if (wbuf) {
+                zrel = away * 0x1p-20f;
+            }
+            if (wbuf || !eq_band) {
+                zslope += away * hle_redraw_slope() / (float)(rt ? rt->scale : ds->scale);
+            }
         }
         bias = true;
         if (eq_band && zeq) {
@@ -8224,6 +8319,11 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
         memcpy(&pc.psc[18], bias ? &zofs : &(float){ 0.0f }, 4);
         memcpy(&pc.psc[19], bias ? &zslope : &(float){ 0.0f }, 4);
         bias = false;
+    }
+    if (bias && (k.dfmt == VK_FORMAT_D24_UNORM_S8_UINT || k.dfmt == VK_FORMAT_D16_UNORM)) {
+        /* the driver's unit of it, one step on the NV2A: with NVIDIA's two,
+         * every title's decals stood twice as far off as it asked */
+        zofs /= k.dfmt == VK_FORMAT_D16_UNORM ? g_hvk.caps.bias_unit16 : g_hvk.caps.bias_unit;
     }
     if (!g_hvk.caps.vids) {
         vi_key(&k.vi, c, ad, na);
@@ -8313,7 +8413,7 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
         return;
     }
     bool pending;
-    g_ub_draw_ok = g_ub.on && s->psh && uber_vi_ok(c, ad, na);
+    g_ub_draw_ok = g_ub.on && s->psh && !lop && uber_vi_ok(c, ad, na);
     VkPipeline p = pipeline(&k, rt ? rt : ds, &pending);
     int us = g_ub_slot, us2 = -1;       /* (the interpreters': their config's slot) */
     VkPipeline p2 = VK_NULL_HANDLE;
@@ -8360,6 +8460,7 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
             g_dc.detail_hit = true;
             dc_detail(c, &k, vpc);
         }
+        dc_geometry(c);
     } else if (p && us >= 0) {
         g_dc.cur_interp++;
     }
@@ -8473,6 +8574,16 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
     if (zr) {
         v.minDepth = fminf(fmaxf(zlo + zmove, 0.0f), 1.0f);
         v.maxDepth = fminf(fmaxf(zhi + zmove, 0.0f), 1.0f);
+    }
+    /* under W-buffering the range's start alone, as the distance it is, less
+     * what the pixel stage's own distances round by (a quad standing right
+     * there stays), and the buffer's steps (ff.h HLE_WBUF_*_GLSL) */
+    if (k.vk.wbuf) {
+        if (!s->zclamp && c->zmin > 0.0f && c->zmax > c->zmin) {
+            pc.mvp[8] = c->zmin / c->zscale * (1.0f - 0x1p-20f);
+        }
+        pc.mvp[9] = wfloat ? (f16 ? HLE_WCUT_F16 : HLE_WCUT_F24) :
+                    ds->fmt == VK_FORMAT_D32_SFLOAT_S8_UINT ? HLE_WCUT_INT : HLE_WCUT_NONE;
     }
     /* the depths upside down through the clip volume (shader/ff.h
      * HLE_ZCLIP_INV_GLSL): an integer buffer's, under a perspective (at one w

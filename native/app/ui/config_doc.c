@@ -43,7 +43,7 @@ static const CfgDoc k_docs[] = {
                "own shape, else 4:3), 4:3, 16:9 or stretch"},
     {"overscan", "Overscan: percent of the picture's edges hidden like an old TV, -20 to 20 (below 0 adds a border)"},
     {"crop*", "Crop: console pixels cut off a side, cropl left and cropr right (0 to 96), cropt top and cropb bottom "
-              "(0 to 72)"},
+              "(0 to 72); what is left grows in its shape"},
     {"cal.range", "RGB range: full for PC monitors, limited (16-235) for displays that expect it"},
     {"cal.*", "Calibration (cal.bright brightness, cal.contrast, cal.sat saturation, cal.gamma): -50 to 50, 0 the "
               "original picture"},
@@ -89,7 +89,7 @@ static const CfgDoc k_docs[] = {
                         "(5 by default)"},
     {"stick.*antidz", "Stick anti dead zone: percent a stick gives as soon as it's out of its dead zone, 0 to 50"},
     {"stick.*range", "Stick range: percent, 50 to 150"},
-    {"stick.*shape", "Stick shape: round (the default, the stick's own circle) or square (full on both axes on a "
+    {"stick.*shape", "Stick shape: round (the default, as the stick gives it) or square (full on both axes on a "
                      "diagonal)"},
     {"stick.*curve", "Response curve: linear, relaxed, aggressive, strong or custom (the cp1 to cp4 lines)"},
     {"stick.*cp#", "Custom response curve: percent out at 20, 40, 60 and 80% of the travel (cp1 to cp4)"},
@@ -111,6 +111,8 @@ static const CfgDoc k_docs[] = {
     {"touch.sticks", "The touch controller's stick clicks: buttons (L3 and R3 on the screen, moved and sized in the editor) or tap "
                      "(a stick tapped twice and held)"},
     {"touch.vibrate", "The device's vibration with player 1's rumble: 1 while the touch controller plays, always (with any controller too), 0 off"},
+    {"android.orientation", "Screen orientation: landscape (turning with the phone while its auto-rotate is on) or reversed "
+                            "(always the other way up)"},
     {"android.refresh", "Screen refresh rate: auto (the fastest multiple of 60 Hz) or system (as the phone sets it), from the next start"},
     {"android.sustained", "Steady performance: 1 keeps the clocks the phone can hold for long (where it offers it), from the next start"},
     {"touch.layout", "Touch controller layout: the editor's moves and sizes, name:x,y,size;... (Reset in the editor clears it)"},

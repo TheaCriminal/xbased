@@ -515,6 +515,17 @@ static bool fifo_open(void)
     return hle_host_gpu_reg(NV_PGRAPH_FIFO) & 1;
 }
 
+bool hle_pb_in_trap(void)
+{
+    return __atomic_load_n(&g_pb.trap_wait, __ATOMIC_ACQUIRE) &&
+           ((hle_host_gpu_reg(NV_PGRAPH_INTR) & PGRAPH_INTR_ERROR) || !fifo_open());
+}
+
+bool hle_pb_flip_ahead(void)
+{
+    return !flip_done();
+}
+
 /* GET as the decoder consumes, and the return offset inside a call: D3D
  * measures the GPU's progress by them (reading the subroutine register when
  * GET is outside the push buffer). A fence slot it judges far enough ahead
@@ -539,6 +550,24 @@ void hle_pb_subroutine_written(uint32_t v)
     __atomic_store_n(&g_pb.sub_req, true, __ATOMIC_RELEASE);
 }
 
+/* DMA_SUBROUTINE as the console has it: the return address, which stays
+ * there after the return, and bit 0 inside a call. D3D enters a recorded
+ * run by a JUMP too, writing the address it comes back to itself (bit 0
+ * clear), and while GET is in a run that address is where it takes the GPU
+ * to be. Given 0 outside a call, it took a fence the GPU was past already
+ * for one far ahead, asked to be woken there and slept for good: V-Rally 3
+ * stopped now and then as a race began, xbased still running (#908). */
+static uint32_t sub_reg(const HlePusher *p)
+{
+    return p->sub_return | p->sub_active;
+}
+
+static void sub_set(HlePusher *p, uint32_t v)
+{
+    p->sub_active = v & 1;
+    p->sub_return = v & ~3u;
+}
+
 static void sub_take(void)
 {
     if (!__atomic_exchange_n(&g_pb.sub_req, false, __ATOMIC_ACQ_REL)) {
@@ -548,10 +577,9 @@ static void sub_take(void)
     HlePusher *p = &g_pb.p;
     if (g_pb.sub_writes < 4) {
         hle_log("xbased-hle-pb", "DMA_SUBROUTINE %08x -> %08x (the guest's) at GET %08x",
-                p->sub_active ? p->sub_return | 1 : 0, v, p->get);
+                sub_reg(p), v, p->get);
     }
-    p->sub_active = v & 1;
-    p->sub_return = v & ~3u;
+    sub_set(p, v);
     g_pb.last_sub = v;
     g_pb.sub_writes++;
 }
@@ -559,7 +587,7 @@ static void sub_take(void)
 static void publish_get(void)
 {
     const HlePusher *p = &g_pb.p;
-    g_pb.last_sub = p->sub_active ? p->sub_return | 1 : 0;
+    g_pb.last_sub = sub_reg(p);
     hle_host_gpu_reg_set(NV_PFIFO_CACHE1_DMA_SUBROUTINE, g_pb.last_sub);
     hle_host_gpu_reg_set(NV_PFIFO_CACHE1_DMA_GET, p->get);
     g_pb.last_get = p->get;
@@ -907,43 +935,64 @@ static inline bool packet_start(void)
  * read ahead in. */
 static uint32_t g_run_put;
 
-/* Whether the method after the one being taken is SET_BEGIN_END prim on the
- * 3D object, in the push buffer given already (no branch before it): what a
- * strip's end waits for to join the next (pb/pbdraw.c join_end_strip). */
-static int g_nb_hint = -1;              /* do_strip's: the next method known to begin a strip */
-
-bool hle_pb_next_begin(uint32_t prim)
+/* Where the words given end, from GET on: at DMA_PUT, or with that behind
+ * GET (Tomb Raider: Legend's draws are in buffers it made before and calls)
+ * at the branch on the way to it, whatever comes first. */
+static uint32_t given_end(const HlePusher *p)
 {
+    return g_run_put > p->get ? g_run_put : MIN(p->dma_limit, 0x0FFFFFFFu) & ~3u;
+}
+
+/* do_strip's: the next method is known to begin another of prim */
+static int g_nb_hint = -1;
+
+#define NEXT_WORDS 256u         /* looked at after a draw's end: a state sent again whole (D3D's is ~100) */
+
+uint32_t hle_pb_next_begin(uint32_t prim, uint32_t cload, uint32_t *to)
+{
+    *to = 0;
     if (g_nb_hint >= 0) {
-        return g_nb_hint != 0;
+        return g_nb_hint ? prim : 0;
     }
     const HlePusher *p = &g_pb.p;
-    const uint32_t put = g_run_put;
-    uint32_t at = p->get + 4;               /* the word after the one being taken */
-    uint32_t m, subch;
-    if (!g_pb.in_run || put <= p->get || at >= put) {
-        return false;
+    if (!g_pb.in_run) {
+        return 0;
     }
-    if (p->left > 1) {
-        m = p->noninc ? p->method : p->method + 4;
-        subch = p->subch;
-    } else {
-        const uint32_t *w = fetch(NULL, p->dma_base + at, 1);
-        if (!w || (*w & 0xE0030003u) != 0 || ((*w >> 18) & 0x7FFu) == 0) {
-            return false;                   /* a branch, a non-increasing packet, or none */
+    const uint32_t first = p->get + 4, end = MIN(given_end(p), p->get + 4 * NEXT_WORDS);
+    const uint32_t *w = first < end ? fetch(NULL, p->dma_base + first, (end - first + 3) / 4) : NULL;
+    if (!w) {
+        return 0;
+    }
+    uint32_t left = p->left - 1, subch = p->subch;
+    bool noninc = p->noninc, between = false;
+    uint32_t m = noninc ? p->method : p->method + 4;
+    for (uint32_t at = first; at < end; at += 4, w++) {
+        if (!left) {
+            if (*w & 0xA0030003u) {
+                return 0;                   /* a branch */
+            }
+            m = *w & 0x1FFCu;
+            subch = (*w >> 13) & 7;
+            left = (*w >> 18) & 0x7FFu;
+            noninc = *w & 0x40000000u;
+            continue;
         }
-        m = *w & 0x1FFCu;
-        subch = (*w >> 13) & 7;
-        at += 4;
-        if (at >= put) {
-            return false;
+        if (g_pb.obj_class[subch] != 0x97) {
+            return 0;
         }
+        if (m == NV097_SET_BEGIN_END) {
+            *to = between ? at : 0;
+            return *w;
+        }
+        if (m == NV_NO_OPERATION ? *w != 0 :
+            m < 0x0200 || k_kelvin_acts[(m >> 2) & 0x7FF] || !hle_pbd_same(m, *w, &cload)) {
+            return 0;
+        }
+        between = true;
+        left--;
+        m += noninc ? 0 : 4;
     }
-    if (m != NV097_SET_BEGIN_END || g_pb.obj_class[subch & 7] != 0x97) {
-        return false;
-    }
-    const uint32_t *v = fetch(NULL, p->dma_base + at, 1);
-    return v && *v == prim;
+    return 0;
 }
 
 #define NV097_ARRAY_ELEMENT16_M 0x1800u
@@ -987,8 +1036,8 @@ static void do_strip(uint32_t prim, const uint32_t *w, uint32_t k, bool odd, uin
 static void strip_burst(unsigned subch, uint32_t prim)
 {
     HlePusher *p = &g_pb.p;
-    const uint32_t put = g_run_put;
-    if (!g_pb.in_run || p->left != 1 || p->noninc || put <= p->get) {
+    const uint32_t put = given_end(p);
+    if (!g_pb.in_run || p->left != 1 || p->noninc) {
         return;
     }
 #if XBASED_DIAG
@@ -1070,8 +1119,8 @@ static int count_method(void *opaque, unsigned subch, uint32_t m, uint32_t v)
     if (m == NV_NO_OPERATION && !v) {
         return HLE_PB_GO;                       /* padding (Crimson Sea: 1.3M a second) */
     }
-    if (__builtin_expect(g_pbd_join_on, 0)) {
-        hle_pbd_join_check(m, v, g_pb.obj_class[subch] == 0x97);   /* strips joined: drawn first? */
+    if (__builtin_expect(g_pbd_join_on, 0) && g_pb.p.get >= g_pbd_join_to) {
+        hle_pbd_join_check(m, v, g_pb.obj_class[subch] == 0x97);   /* draws joined: drawn first? */
     }
     if (m == NV_NO_OPERATION && g_pb.runs_ok && ((v & 0x1F) == 3 || (v & 0x1F) == 4) && run_record(v)) {
         g_pb.runs++;
@@ -1096,7 +1145,7 @@ static int count_method(void *opaque, unsigned subch, uint32_t m, uint32_t v)
         hle_host_gpu_reg_set(NV_PGRAPH_TRAPPED_DATA_LOW, v);
         hle_host_gpu_reg_set(NV_PGRAPH_NSOURCE, PGRAPH_NSOURCE_NOTIFICATION);
         hle_host_gpu_reg_mask(NV_PGRAPH_INTR, PGRAPH_INTR_ERROR, PGRAPH_INTR_ERROR);
-        g_pb.trap_wait = true;
+        __atomic_store_n(&g_pb.trap_wait, true, __ATOMIC_RELEASE);
         g_pb.trap_flips = __atomic_load_n(&g_fl_flips, __ATOMIC_ACQUIRE);
         g_pb.trap_starts = __atomic_load_n(&g_starts, __ATOMIC_ACQUIRE);
         g_trel.held = g_pb.p.dma_base + g_pb.p.get;
@@ -1174,7 +1223,7 @@ static uint32_t count_run(void *opaque, unsigned subch, uint32_t m, bool noninc,
         }
         return k;               /* a trap's word (not 0) is count_method's */
     }
-    if (__builtin_expect(g_pbd_join_on, 0)) {
+    if (__builtin_expect(g_pbd_join_on, 0) && g_pb.p.get >= g_pbd_join_to) {
         hle_pbd_join_check(m, 0, g_pb.obj_class[subch & 7] == 0x97);
     }
     if (g_pb.obj_class[subch & 7] == 0x97) {
@@ -1371,6 +1420,7 @@ static void consume_pass(void)
         /* a new push buffer, or D3D set GET itself (a reset) */
         hle_pb_pusher_init(p, base, limit);
         p->get = reg_get;
+        sub_set(p, hle_host_gpu_reg(NV_PFIFO_CACHE1_DMA_SUBROUTINE));
         g_pb.inst = inst;
         g_pb.synced = true;
     } else {
@@ -1387,8 +1437,7 @@ static void consume_pass(void)
                     "object %05x base %08x limit %08x: skipped to PUT (subroutine %08x, "
                     "register %08x, guest writes %llu)", hle_pb_error_name(e), p->error_get,
                     p->error_word, put, inst, base, limit,
-                    p->sub_active ? p->sub_return | 1 : 0,
-                    hle_host_gpu_reg(NV_PFIFO_CACHE1_DMA_SUBROUTINE),
+                    sub_reg(p), hle_host_gpu_reg(NV_PFIFO_CACHE1_DMA_SUBROUTINE),
                     (unsigned long long)g_pb.sub_writes);
         }
         hle_pb_pusher_init(p, base, limit);                     /* the spike goes on */
@@ -2313,6 +2362,8 @@ void hle_pb_state_get(HlePbState *s)
     memcpy(s->gamma, g_pb.gamma, sizeof(s->gamma));
     s->gamma_req = g_pb.gamma_req;
     s->gamma_set = g_pb.gamma_set;
+    s->blank = __atomic_load_n(&g_pb.blank_req, __ATOMIC_ACQUIRE) ? g_pb.blank_on : hle_pbd_blanked();
+    s->disp_mode = __atomic_load_n(&g_disp_mode, __ATOMIC_ACQUIRE);
 }
 
 /* A load, before the guest runs (the decode thread asleep, no kick yet). */
@@ -2358,6 +2409,14 @@ void hle_pb_state_set(const HlePbState *s)
     memcpy(g_pb.gamma, s->gamma, sizeof(s->gamma));
     g_pb.gamma_set = s->gamma_set;
     g_pb.gamma_req = s->gamma_req || s->gamma_set;      /* the ramp applied again */
+    g_pb.blank_on = g_pb.blank_req = s->blank;
+    /* The title set its video mode before and doesn't again: without it Kung
+     * Fu Chaos' fights, half a frame shown on the whole screen (mode_size),
+     * came back from a state squeezed into its top half. */
+    if (s->disp_mode) {
+        __atomic_store_n(&g_disp_mode, s->disp_mode, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&g_disp_modes, 1, __ATOMIC_RELEASE);
+    }
 }
 
 /* A kick that came this soon after the decoder had nothing left to do is

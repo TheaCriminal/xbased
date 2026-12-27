@@ -10,6 +10,7 @@
 #include "hw/xbox/hle/host.h"
 #include "hw/xbox/hle/vk/vkdev.h"
 #include "hw/xbox/hle/shader/glsl_compile.h"
+#include "hw/xbox/hle/shader/spvmark.h"
 #include "hw/xbox/hle/vk/back_int.h"
 #include "hw/xbox/hle/vk/batch.h"
 #include "hw/xbox/hle/vk/compat.h"
@@ -295,6 +296,7 @@ static void caps_override(HleCaps *c)
         { "fbloop", offsetof(HleCaps, fbloop) },     { "lodbias", offsetof(HleCaps, lod_bias) },
         { "eds3", offsetof(HleCaps, eds3) },         { "gpl", offsetof(HleCaps, gpl) },
         { "zinv", offsetof(HleCaps, zinv) },
+        { "logicop", offsetof(HleCaps, logic_op) },
     };
     for (char *save = NULL, *t = strtok_r(v, ", ", &save); t; t = strtok_r(NULL, ", ", &save)) {
         const char *name = *t == '-' ? t + 1 : t;
@@ -331,6 +333,46 @@ static bool vram_full(VkDeviceSize size)
     char v[NC_PROP_VALUE_MAX] = "";
     return hle_prop_get("debug.xbased.vram", v) > 0 && atoi(v) > 0 &&
            __atomic_add_fetch(&s_taken, size, __ATOMIC_RELAXED) > (uint64_t)atoi(v) << 20;
+}
+
+/* AMD's driver for Windows builds its shaders by what the device was made
+ * with: with VK_EXT_vertex_input_dynamic_state enabled their inputs have
+ * other registers. What it keeps of them on the disk, by the program's path,
+ * doesn't say how they were built. Since 1.4.7 leaves that extension off
+ * (driver_bans), a folder where an older version had run drew with those
+ * shaders, the menu too, all of it black (Vega and Polaris, driver 0x800117:
+ * #884, #920). With VK_EXT_graphics_pipeline_library in one run and not in the
+ * next, a Radeon 890M (driver 26.11.2) stopped responding at the first shader
+ * it had kept. The mark is of all that is enabled: with something else on,
+ * none of ours is one of those kept. */
+static uint32_t shader_mark(const char *const *exts, uint32_t nx, const VkPhysicalDeviceFeatures *f)
+{
+    uint32_t h = 2166136261u;           /* (FNV-1a) */
+    for (uint32_t i = 0; i < nx; i++) {
+        for (const char *p = exts[i]; *p; p++) {
+            h = (h ^ (uint8_t)*p) * 16777619u;
+        }
+    }
+    for (const uint8_t *p = (const uint8_t *)f, *end = p + sizeof(*f); p < end; p++) {
+        h = (h ^ *p) * 16777619u;
+    }
+    return h | 1u;                      /* (0: none) */
+}
+
+VkShaderModule hle_vk_module(const uint32_t *spv, size_t nw)
+{
+    if (!spv) {
+        return VK_NULL_HANDLE;
+    }
+    VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                                    .codeSize = nw * 4, .pCode = spv };
+    g_autofree uint32_t *own = g_hvk.shader_mark ? g_new(uint32_t, nw + HLE_SPV_MARK_WORDS) : NULL;
+    if (own && hle_spv_mark(own, spv, nw, g_hvk.shader_mark)) {
+        ci.codeSize += HLE_SPV_MARK_WORDS * 4;
+        ci.pCode = own;
+    }
+    VkShaderModule m = VK_NULL_HANDLE;
+    return g_hvk.t.vkCreateShaderModule(g_hvk.dev, &ci, NULL, &m) == VK_SUCCESS ? m : VK_NULL_HANDLE;
 }
 
 bool hle_vk_image_memory(VkImage img, VkDeviceMemory *mem, const char *what)
@@ -737,6 +779,7 @@ static int vk_init_one(void)
     c->line_quads = !c->wide_lines && q.features.geometryShader;
 #else
     need(c, q.features.largePoints, "largePoints");
+    c->logic_op = q.features.logicOp;   /* (D3D12's are an integer target's only) */
 #endif
     c->depth_clamp = q.features.depthClamp;
     /* NVIDIA's and AMD's GPUs, measured with their own drivers. Qualcomm's
@@ -747,6 +790,8 @@ static int vk_init_one(void)
               p12.driverID == VK_DRIVER_ID_AMD_PROPRIETARY ||
               p12.driverID == VK_DRIVER_ID_AMD_OPEN_SOURCE ||
               p12.driverID == VK_DRIVER_ID_MESA_RADV;
+    c->zsteps = 1;                      /* (until they are known: vk/zcheck.h) */
+    c->bias_unit = c->bias_unit16 = 1.0f;
     need(c, ok_tl, "timelineSemaphore");
     /* the bindless set: its arrays indexed nonuniformEXT, written while bound */
     c->bindless = ok_rda && ok_pb && ok_uab && ok_nui &&
@@ -972,7 +1017,7 @@ static int vk_init_one(void)
 #endif
     f.features.depthClamp = c->depth_clamp;
     f.features.shaderSampledImageArrayDynamicIndexing = !c->bindless;
-    f.features.logicOp = q.features.logicOp;
+    f.features.logicOp = c->logic_op;
     f.features.dualSrcBlend = q.features.dualSrcBlend;
     f.features.textureCompressionBC = q.features.textureCompressionBC;
     f.features.samplerAnisotropy = c->aniso;
@@ -1093,6 +1138,7 @@ static int vk_init_one(void)
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f,
         .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
         .enabledExtensionCount = nx, .ppEnabledExtensionNames = exts };
+    v->shader_mark = vi_uncached ? shader_mark(exts, nx, &f.features) : 0;
     VkResult r = vkCreateDevice(v->phys, &dci, NULL, &v->dev);
     if (r != VK_SUCCESS) {
         hle_log("xbased-hle-back", "vk: vkCreateDevice failed (%d)", r);

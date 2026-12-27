@@ -62,9 +62,10 @@ void nc_irq_tick(void);
  * to a word the loop reads also ends (nc_irq_ram_written): the GPU's
  * semaphores and reports, which no interrupt follows. Entered with the
  * words' physical addresses (at most 4) before they are read (its count of
- * such writes back), then waited with that count; *written whether one
- * ended it. */
+ * such writes back), then waited with that count (*written whether one
+ * ended it), or left without waiting. */
 uint32_t nc_irq_spin_enter(const uint32_t *pa, int n);
+void nc_irq_spin_leave(void);
 uint32_t nc_irq_spin_wait(uint64_t deadline_ns, uint64_t max_ns, uint32_t writes, bool *written);
 /* A device wrote guest RAM at physical [pa, pa + len) (hle dirty tracking):
  * ends a spin-wait's wait on a word there */

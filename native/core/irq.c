@@ -546,12 +546,17 @@ uint32_t nc_irq_spin_enter(const uint32_t *pa, int n)
     return __atomic_load_n(&g_ram_writes, __ATOMIC_ACQUIRE);
 }
 
+void nc_irq_spin_leave(void)
+{
+    __atomic_store_n(&g_spin_waiting, 0, __ATOMIC_RELAXED);
+}
+
 static uint32_t idle_wait(uint64_t deadline_ns, uint64_t max_ns, const uint32_t *writes);
 
 uint32_t nc_irq_spin_wait(uint64_t deadline_ns, uint64_t max_ns, uint32_t writes, bool *written)
 {
     const uint32_t lines = idle_wait(deadline_ns, max_ns, &writes);
-    __atomic_store_n(&g_spin_waiting, 0, __ATOMIC_RELAXED);
+    nc_irq_spin_leave();
     *written = __atomic_load_n(&g_ram_writes, __ATOMIC_ACQUIRE) != writes;
     return lines;
 }

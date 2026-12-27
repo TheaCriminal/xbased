@@ -94,8 +94,10 @@ File managers also offer xbased for ISO, XISO, CCI and CHD files.
 
 ## Settings only on Android
 
-These are in **Settings > Display** and work from the next start.
+These are in **Settings > Display**. The last two work from the next start.
 
+- **Screen orientation** is landscape by default, and turns with the phone
+  while its auto-rotate is on. Reversed keeps it always the other way up.
 - **Screen refresh rate** puts the screen at the fastest rate that's a
   multiple of 60 Hz, so every frame stays on screen for the same time. As the
   phone sets it leaves it alone.

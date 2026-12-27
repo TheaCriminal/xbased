@@ -21,6 +21,7 @@ typedef struct HleDispSlot {
     bool held;
     bool written;               /* its copy submitted (hle_disp_end_write) */
     uint32_t swap_id;
+    uint32_t pa;                /* the guest memory it is a frame of (HleCmdSwap) */
     uint64_t value;
     uint64_t due_ns;            /* when it is due on screen (hle_disp_present_at; 0: as it comes) */
     int64_t front_ns;           /* when it was made front (0: not yet), */
@@ -308,9 +309,27 @@ static void to_front(int i, uint32_t swap_id)
     hle_hitch_frame(swap_id, HLE_FR_FRONT);
 }
 
-int hle_disp_begin_write(uint32_t swap_id, uint64_t value, bool movie)
+/* The oldest frame waiting for its flip, not in the presenter's hands nor on
+ * screen before it (early); of those drawn over by a frame at pa, when given.
+ * -1: none. Under the lock. */
+static int slot_waiting(uint32_t pa)
+{
+    const HleDispSlot *shown = pa ? shown_slot() : NULL;
+    int pick = -1;
+    for (int i = 0; i < HLE_DISP_SLOTS; i++) {
+        const HleDispSlot *s = &g_disp.s[i];
+        if ((s->state == SLOT_PENDING || s->state == SLOT_READY) && !s->held && (!pa || (s->pa == pa && s != shown)) &&
+            (pick < 0 || s->swap_id < g_disp.s[pick].swap_id)) {
+            pick = i;
+        }
+    }
+    return pick;
+}
+
+int hle_disp_begin_write(uint32_t swap_id, uint64_t value, uint32_t pa, bool movie)
 {
     HLE_RUN_STATIC(unsigned, s_none, 0)
+    HLE_RUN_STATIC(unsigned, s_let_go, 0)
     hle_mutex_lock(&g_disp.lock);
     int pick = -1;
     bool any = false;
@@ -337,6 +356,14 @@ int hle_disp_begin_write(uint32_t swap_id, uint64_t value, bool movie)
                 pick = i;
             }
         }
+        /* none: a frame waiting that the console never shows now, this one
+         * drawn over it in its memory, or flipped to already. Its flip waited
+         * for instead may not come: the title's D3D lost it, or its CPU is
+         * waiting for the GPU's work behind this very swap (#782) */
+        const bool flipped = g_disp.present_late && swap_id <= g_disp.want;
+        if (pick < 0 && (pa || flipped) && (pick = slot_waiting(flipped ? 0 : pa)) >= 0) {
+            g_disp.st.dropped++;
+        }
         int64_t waited = g_get_monotonic_time() - t0;
         if (pick >= 0 || waited >= 300000) {
             break;
@@ -344,24 +371,20 @@ int hle_disp_begin_write(uint32_t swap_id, uint64_t value, bool movie)
         if (waited >= 100000) {
             /* nothing presented for 100 ms (guest paused?): drop the oldest
              * unpresented frame instead of stalling the render thread */
-            uint32_t oldest = UINT32_MAX;
-            for (int i = 0; i < HLE_DISP_SLOTS; i++) {
-                HleDispSlot *s = &g_disp.s[i];
-                if ((s->state == SLOT_PENDING || s->state == SLOT_READY) && !s->held &&
-                    s->swap_id < oldest) {
-                    oldest = s->swap_id;
-                    pick = i;
-                }
-            }
+            pick = slot_waiting(0);
             if (pick >= 0) {
                 g_disp.st.dropped++;
+                if (s_let_go++ < 4) {
+                    hle_log("xbased-hle-back", "display: no flip in the %d ms swap %u waited for a slot: swap %u let go",
+                            (int)(waited / 1000), swap_id, g_disp.s[pick].swap_id);
+                }
                 break;
             }
         }
         g_disp.st.write_waits++;
-        uint32_t pa = hle_hitch_enter(HLE_ACT_DISPLAY);
+        const uint32_t was = hle_hitch_enter(HLE_ACT_DISPLAY);
         hle_cond_timedwait(&g_disp.cond, &g_disp.lock, 50);
-        hle_hitch_leave(pa);
+        hle_hitch_leave(was);
     }
     if (pick >= 0) {
         HleDispSlot *s = &g_disp.s[pick];
@@ -369,6 +392,7 @@ int hle_disp_begin_write(uint32_t swap_id, uint64_t value, bool movie)
         s->written = false;
         gpu_ended(s, 0);
         s->swap_id = swap_id;
+        s->pa = pa;
         hle_hitch_frame(swap_id, HLE_FR_WRITE);
         s->value = value;
         s->due_ns = 0;

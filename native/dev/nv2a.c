@@ -202,6 +202,19 @@ static int64_t g_pick_off_ns = -1;    /* pickups after a vsync (smoothed, 0..per
 #define PICK_TURN_MIN 3000000ll
 static int64_t g_pick_step[PICK_TURN_N], g_pick_turn, g_pick_last = -1;
 static unsigned g_pick_n;
+/* When the game's pictures come, after a vblank: on average of late, how far
+ * apart, and what of it the vblank's place allows for (took). Half a period
+ * from the pickups, one flipped at its vblank comes half a period before
+ * its own. One drawn from its vblank on (V-Rally 3) comes the time that takes
+ * later, 4 ms on a fast processor and 8 on another, right as it's picked up:
+ * one in time, the next a refresh too late (#882, 60 Hz, V-Sync off). The
+ * place moves for a quarter of a refresh and more, so for few games, and not
+ * where they come anywhere. */
+#define CAME_N 16
+static struct {
+    int64_t off, apart, took;
+    unsigned n, told;
+} g_came;
 #define VSYNC_LEAD   3000000ll
 #define VSYNC_STALE  200000000ull
 /* Push-buffer mode (hle_host_pb_mode): the HLE consumes channel 0's FIFO. */
@@ -1095,6 +1108,27 @@ void nc_dev_nv2a_display_pickup(uint64_t ns)
     }
 }
 
+void nc_dev_nv2a_display_came(uint64_t ns)
+{
+    const int64_t pd = (int64_t)__atomic_load_n(&g_disp_period_ns, __ATOMIC_RELAXED), frame = (int64_t)frame_ns();
+    const uint64_t vb = nc_dev_nv2a_last_vblank();
+    if (!pd || !vb) {
+        return;
+    }
+    const int64_t of = g_came.n < CAME_N ? ++g_came.n : CAME_N;
+    const int64_t d = wrap_half((int64_t)ns - (int64_t)vb - g_came.off, frame);
+    g_came.off = wrap_half(g_came.off + d / of, frame);
+    g_came.apart += (llabs(d) - g_came.apart) / of;
+    if (of < CAME_N || g_came.apart > pd / 5 || llabs(wrap_half(g_came.off - g_came.took, pd)) <= pd / 4) {
+        return;
+    }
+    __atomic_store_n(&g_came.took, g_came.off, __ATOMIC_RELAXED);
+    if (g_came.told++ < 8) {
+        nc_log("xbased-native", "nv2a: the game's pictures come %.1f ms after their vblanks: the vblanks as much sooner",
+               g_came.off / 1e6);
+    }
+}
+
 /* How long before a vsync a timed present goes (display_grid): half a
  * refresh at 60 Hz and below, above it PRESENT_AFTER past the vsync before,
  * up to PRESENT_ROOM (120 Hz 6.8 ms, 144 Hz 5.4, 240 Hz 2.7). */
@@ -1144,7 +1178,8 @@ static bool display_grid(uint64_t *vs_out, uint64_t *pd_out, int64_t *at_out, bo
         return false;
     }
     const int64_t pick = __atomic_load_n(&g_pick_off_ns, __ATOMIC_RELAXED);
-    int64_t at = pick < 0 ? -VSYNC_LEAD : pick + (int64_t)pd / 2;  /* after a vsync */
+    int64_t at = pick < 0 ? -VSYNC_LEAD                             /* after a vsync */
+                          : pick + (int64_t)pd / 2 - __atomic_load_n(&g_came.took, __ATOMIC_RELAXED);
     if (filled) {
         at = -(int64_t)(lead % pd);         /* a picture's lead before the vsync it is for */
     } else if (lead) {
@@ -2320,6 +2355,7 @@ bool nc_nv2a_state_load(NcRd *r, unsigned v)
     g_pick_turn = 0;
     g_pick_last = -1;
     g_pick_n = 0;
+    memset(&g_came, 0, sizeof(g_came));
     if (ld(NV_PTIMER_ALARM_0) || ld(NV_PTIMER_INTR_EN_0)) {
         alarm_set();                    /* due from the state's alarm, on its clock */
     }
@@ -2398,6 +2434,7 @@ void nc_dev_nv2a_end(void)
     g_pick_turn = 0;
     g_pick_last = -1;
     g_pick_n = 0;
+    memset(&g_came, 0, sizeof(g_came));
     g_pick_logged = -1;
     g_pick_turning = false;
     g_pick_turns = 0;

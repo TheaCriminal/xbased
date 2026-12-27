@@ -81,6 +81,44 @@ static void test_modulate(void)
     dump("psh_fixed");
 }
 
+/* W-buffering (ff.h HLE_WBUF_CALC_GLSL): a pixel's depth is cut to the buffer's
+ * steps, and what is nearer than the range's start is left out by the pixel,
+ * after the program's own discards */
+static void test_w_depth(void)
+{
+    uint32_t rs[REGS] = { 0 };
+    rs[HLE_PS_RGB_IN] = IN4(R_T0, R_V0, R_ZERO, R_ZERO);
+    rs[HLE_PS_RGB_OUT] = R_R0 << 4;
+    rs[HLE_PS_COUNT] = 1;
+    rs[HLE_PS_TEXMODES] = 1;
+    HlePshKey k;
+    hle_psh_key(rs, &k);
+    HT_CHECK(hle_psh_glsl(&k, buf, sizeof(buf), NULL) > 0);
+    HT_CHECK(strstr(buf, "vW") == NULL && strstr(buf, "gl_FragDepth") == NULL);
+    k.wbuf = 1;
+    k.alpha_test = 1;
+    k.alpha_func = 5;
+    HT_CHECK(hle_psh_glsl(&k, buf, sizeof(buf), NULL) > 0);
+    dump("psh_wbuf");
+    const char *cut = strstr(buf, "if (pc.mvp[2].y == 1.0) wRaw = floor(wRaw);"), *kill = strstr(buf, "discard");
+    HT_CHECK(cut && kill && cut < kill);
+    const char *front = kill ? strstr(kill + 1, "if (vW < pc.mvp[2].x) discard;") : NULL;
+    HT_CHECK(front && strstr(front, "gl_FragDepth = wDepth;\n}\n"));
+    /* EQUAL where two programs' depths are a step apart: the stored one read,
+     * against the distance the pixel stage made */
+    k.fbfetch = HLE_FB_ZEQ24;
+    HT_CHECK(hle_psh_glsl(&k, buf, sizeof(buf), NULL) > 0);
+    dump("psh_wbuf_zeq");
+    HT_CHECK(strstr(buf, "if (wBack < subpassLoad(uZ).r - 1.0 / 16777215.0) discard;") != NULL);
+    HT_CHECK(strstr(buf, "gl_FragCoord.z") == NULL);
+    k.fbfetch = HLE_FB_ZEQ16;
+    HT_CHECK(hle_psh_glsl(&k, buf, sizeof(buf), NULL) > 0);
+    HT_CHECK(strstr(buf, "if (wBack < subpassLoad(uZ).r - 1.0 / 65535.0) discard;") != NULL);
+    k.wbuf = 0;
+    HT_CHECK(hle_psh_glsl(&k, buf, sizeof(buf), NULL) > 0);
+    HT_CHECK(strstr(buf, "if (gl_FragCoord.z < subpassLoad(uZ).r - 2.0 / 65535.0) discard;") != NULL);
+}
+
 /* fog through the final combiner: xfc fog.a, r0, fog.rgb, zero, zero, zero, r0.a;
  * alpha test GREATEREQUAL; linear fog */
 static void test_final_fog(void)
@@ -379,7 +417,7 @@ static void test_texture_kind(void)
     k.compare |= HLE_PSH_TKIND_BIT(3);
     HT_CHECK(hle_psh_glsl(&k, buf, sizeof(buf), &un) > 0);
     dump("psh_kind_str3d");
-    HT_CHECK(strstr(buf, "vec4 t3 = samp2(3u, vec2(dot1, dot2));") != NULL);
+    HT_CHECK(strstr(buf, "vec4 t3 = samp(3u, vec2(dot1, dot2));") != NULL);     /* a linear one's in texels */
     rs[HLE_PS_TEXMODES] = HLE_PST_PROJECT2D | HLE_PST_DOTPRODUCT << 5 | HLE_PST_DOTPRODUCT << 10 |
                           HLE_PST_DOT_STR_CUBE << 15;
     hle_psh_key(rs, &k);
@@ -479,6 +517,8 @@ static void test_two_d(void)
         const char *kill = strstr(buf, "discard");
         HT_CHECK(kill && kill > mn && at(mn, "mix2d(11u, outc, c1, c2, c3, x);"));
         HT_CHECK(at(kill, "vec4 ") == NULL || k.sblend || k.dither);
+        /* a place past the quad's sides keeps no pixel of its own (#384) */
+        HT_CHECK(strstr(buf, "x.x = x.x && (x.y || gO.x) && (x.z || gO.y) && (x.w || gO.x || gO.y);"));
     }
 }
 
@@ -602,6 +642,7 @@ static void test_overflow(void)
 int main(void)
 {
     HT_RUN(test_modulate);
+    HT_RUN(test_w_depth);
     HT_RUN(test_final_fog);
     HT_RUN(test_dot_mux);
     HT_RUN(test_mux_bias);

@@ -140,9 +140,16 @@ const char *hle_box_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *src, VkIm
 bool hle_surf_read_pending(HleVkSurf *s, uint32_t rt_id);
 /* Readback of a scaled surface: subresource (level, layer) of owner o, in
  * layout, blitted down to w x h (guest size) into a scratch image left in
- * TRANSFER_SRC_OPTIMAL. VK_NULL_HANDLE = the format cannot be blitted. */
+ * TRANSFER_SRC_OPTIMAL. VK_NULL_HANDLE = the format cannot be blitted. Each
+ * texel is the mean of the four pixels around its middle (an odd scale's
+ * middle one), what a slope has there: Splashdown's water, points drawn into
+ * a target and read as vertices, is the nearest to the console's that way.
+ * exact: one of those four, for the CPU, which may look for a colour:
+ * Morrowind's inventory keys out the red it cleared its character's target
+ * to, and the pixels mixed with it at an even scale stayed, a red line around
+ * the character and along its joints. */
 VkImage hle_surf_down(VkCommandBuffer cb, HleVkSurf *o, VkImageLayout layout,
-                      uint32_t level, uint32_t layer, uint32_t w, uint32_t h);
+                      uint32_t level, uint32_t layer, uint32_t w, uint32_t h, bool exact);
 /* A w x h scratch image of fmt (transfer source and destination) for texels
  * on their way up; VK_NULL_HANDLE = none (the format cannot be blitted). */
 VkImage hle_surf_scratch(VkFormat fmt, uint32_t w, uint32_t h);

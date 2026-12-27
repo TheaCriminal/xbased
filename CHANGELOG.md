@@ -1,5 +1,84 @@
 # xbased changelog
 
+## 1.4.9 (2026-12)
+
+### New
+- On Mac, the original Xbox's own controllers work through a USB adapter, with
+  their vibration (#909).
+- Screen orientation, in Settings > Display on Android, turns the picture for
+  playing with the phone the other way up (#915).
+- Pictures for adding xbased to your Steam library, in `docs/media/steam`
+  (#913).
+
+### Changes
+- Aspect ratio, crops, overscan and integer scaling work together. Automatic
+  fills the screen in the 16:9 games that kept black bars, Burnout 3 among
+  them, and what's left after a crop grows to use the free space (#625).
+- Automatic also shows ToeJam & Earl III, Colin McRae Rally 3 and World Racing
+  in 16:9.
+- Games that draw many small pieces run faster, among them Dynasty Warriors 3
+  with a crowd on screen and Tomb Raider: Legend (#384).
+- The round shape of the sticks reaches as far on the diagonals as the
+  controller does, so characters run that way too in games like Ed, Edd n Eddy
+  (#917).
+- A game sold in several regions gets the cover of its own (#921).
+- A device that isn't a controller doesn't take a player any more (#778), and
+  generic controllers plugged in before opening xbased work again.
+- Turning off the transitions in and out of games turns off their sound too
+  (#933).
+- Savestates keep the console's sound and video settings (#85). The ones made
+  with this version don't load in older ones.
+
+### Fixes
+- After an update xbased could open to a black screen on AMD graphics in
+  Windows (#884, #920, #927).
+- NFL 2K3 stayed on a black screen (#507).
+- MechAssault 2 stopped at its fifth mission (#363).
+- RalliSport Challenge 2 froze at loading a stage on Android, Mac and the other
+  ARM versions (#935).
+- Tork: Prehistoric Punk could go black at its first scene (#764).
+- Shrek had rectangles around the leaves and their shadows (#919).
+- In Morrowind the character went missing from the inventory after changing
+  equipment, and the pictures of the saves came out black (#774).
+- Superman Returns showed straight cuts across the picture when flying fast on
+  AMD graphics (#473), and specks on the walls on NVIDIA.
+- Small square holes that flickered in the distance on phones in Fable: The
+  Lost Chapters (#925).
+- Soldier of Fortune II ran at less than half its speed (#923).
+- The picture of Double-S.T.E.A.L.: The Second Clash stopped after the first
+  mission (#782). Ninja Gaiden Black, Grand Theft Auto III and other games show
+  each picture a frame sooner with the same change.
+- V-Rally 3 and Colin McRae Rally 3 could freeze (#908). V-Rally 3 also ran
+  unevenly with V-Sync off or after opening the menu (#882).
+- The Thing froze soon after loading a savestate (#922).
+- Tony Hawk's Underground never finished loading with saves brought from
+  another console (#646).
+- The missile alert and the radio voices of Deadly Skies weren't heard, and the
+  game could freeze (#212, #233).
+- Sounds that only came out of the left speaker, or not at all, in Knockout
+  Kings 2002, Fight Night Round 3, 007: Agent Under Fire and 2002 FIFA World
+  Cup (#142, #190, #873, #931).
+- Loose black pieces around the characters of Ed, Edd n Eddy (#916).
+- The logo of Legacy of Kain: Defiance was white, and the picture broke up with
+  each blow (#832).
+- The mirror, the metal hand and the mouths of The Matrix: Path of Neo (#924).
+- Sega Soccer Slam looked the same at every resolution (#497).
+- Light lines across the walls of Urban Chaos (#865).
+- Lines through the fighters of Capcom Fighting Evolution with a CRT filter or
+  a shader preset (#928).
+- A thin dark line in the battle menu of Dynasty Warriors 3 (#384).
+- The glow of the night vision goggles in Splinter Cell: Pandora Tomorrow was
+  off its centre.
+- Downloaded content copied to the hard disk was refused by some games, such as
+  ToeJam & Earl III (#633).
+- Baldur's Gate: Dark Alliance and other games crawled on Mac (#914).
+- A savestate made on a still screen came back black, and the fights of Kung Fu
+  Chaos came back squeezed into the top half.
+- Leaving a game after playing for a while could close xbased on Xbox Series.
+- A game that didn't stop left xbased stuck on Mac.
+- xbased closed without a word when it was opened from inside the zip. It says
+  which files are missing now.
+
 ## 1.4.8 (2026-12)
 
 ### New

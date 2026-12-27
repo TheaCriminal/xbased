@@ -127,13 +127,7 @@ static VkShaderModule module(HleShaderStage st, const char *src)
 {
     size_t n = 0;
     uint32_t *spv = hle_glsl_compile(st, src, &n);
-    if (!spv) {
-        return VK_NULL_HANDLE;
-    }
-    VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                                    .codeSize = n * 4, .pCode = spv };
-    VkShaderModule m = VK_NULL_HANDLE;
-    T.vkCreateShaderModule(g_hvk.dev, &ci, NULL, &m);
+    VkShaderModule m = hle_vk_module(spv, n);
     g_free(spv);
     return m;
 }

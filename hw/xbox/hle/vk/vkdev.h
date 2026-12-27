@@ -78,6 +78,14 @@ typedef struct HleCaps {
     bool zinv;                  /* a viewport's depth range from 1 to 0, known to work and
                                    nearer the console's depths (shader/ff.h
                                    HLE_ZCLIP_INV_GLSL) */
+    uint32_t zsteps;            /* the steps toward the eye that a pass drawing a surface
+                                   again needs to land on it: 0 on a GPU that repeats its
+                                   depths (found out as xbased starts, vk/zcheck.h) */
+    bool w_repeats;             /* under W-buffering such a pass has the depths of the first
+                                   (vk/zcheck.h too) */
+    float bias_unit, bias_unit16;   /* the steps of a 24-bit depth buffer, and of a 16-bit
+                                   one, that a polygon offset's constant of one adds: one
+                                   on the NV2A (vk/zcheck.h too) */
     bool d24s8;                 /* D24_UNORM_S8_UINT a sampled, filtered depth attachment,
                                    else D32_SFLOAT_S8_UINT (vk/surf.c) */
     bool vfmt3;                 /* the 3-component 8- and 16-bit vertex formats as the driver
@@ -126,6 +134,7 @@ typedef struct HleCaps {
 #endif
     bool wide_lines;            /* enabled when present: lines as wide as the NV2A's
                                    SET_LINE_WIDTH */
+    bool logic_op;              /* the chip's logic operations by the GPU's own */
     bool fill_lines;            /* fillModeNonSolid: SET_FRONT / BACK_POLYGON_MODE's
                                    lines and points */
     bool cache_control;         /* pipelineCreationCacheControl: a pipeline asked of the
@@ -157,6 +166,7 @@ typedef struct HleVk {
     VkPhysicalDeviceProperties props;
     VkPhysicalDeviceMemoryProperties mem;
     HleCaps caps;
+    uint32_t shader_mark;       /* (hle_vk_module; 0: none) */
 } HleVk;
 
 extern HleVk g_hvk;
@@ -201,6 +211,9 @@ VkResult hle_vk_idle(uint64_t ns, const char *what);
 int64_t hle_vk_queue_wait_ns(void);
 int hle_vk_memtype(uint32_t bits, VkMemoryPropertyFlags want,
                    VkMemoryPropertyFlags avoid);
+/* The shader module of spv (nw words); none for NULL or when the driver takes
+ * it not. */
+VkShaderModule hle_vk_module(const uint32_t *spv, size_t nw);
 /* Memory for img, bound to it: the GPU's own or, with no more room there,
  * the system's (the GPU is slower with it, the picture is whole). false:
  * none (*mem null), logged as what's (hle_vk_check). */

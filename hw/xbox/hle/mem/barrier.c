@@ -168,19 +168,23 @@ void hle_mem_mark_landed(uint32_t pa, uint32_t len)
     hle_host_mem_landed(hle_ram_addr_base() + pa, len);
 }
 
-uint64_t hle_mem_wseq_sum(uint32_t pa, uint32_t len, uint32_t *first, uint32_t *last)
+uint64_t hle_mem_wseq_sum(uint32_t pa, uint32_t len, uint32_t *first, uint32_t *last, uint32_t *each)
 {
     uint64_t s = 0;
     *first = *last = 0;
-    if (!g_wseq || !len || (uint64_t)pa + len > g_ram) {
+    if (!len) {
         return 0;
     }
     const uint32_t p0 = pa >> 12, p1 = (pa + len - 1) >> 12;
-    for (uint32_t p = p0; p <= p1; p++) {
-        const uint32_t w = __atomic_load_n(&g_wseq[p], __ATOMIC_ACQUIRE);
+    const bool counted = g_wseq && (uint64_t)pa + len <= g_ram;
+    for (uint32_t p = p0; (counted || each) && p <= p1; p++) {
+        const uint32_t w = counted ? __atomic_load_n(&g_wseq[p], __ATOMIC_ACQUIRE) : 0;
         s += w;
         *first = p == p0 ? w : *first;
         *last = w;
+        if (each) {
+            each[p - p0] = w;
+        }
     }
     return s;
 }

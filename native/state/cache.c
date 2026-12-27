@@ -236,11 +236,13 @@ static void index_set(const char *key, uint64_t size, uint64_t mtime, uint64_t c
     memcpy(e->hash, hash, 16);
 }
 
+/* (in pieces, as g_file_set_contents: glib.c) */
+#define WRITE_PIECE ((size_t)1 << 20)
 static bool write_all(int fd, const void *p, size_t n)
 {
     const uint8_t *q = p;
     while (n) {
-        const ssize_t w = write(fd, q, n);
+        const ssize_t w = write(fd, q, n < WRITE_PIECE ? n : WRITE_PIECE);
         if (w < 0 && errno == EINTR) {
             continue;
         }

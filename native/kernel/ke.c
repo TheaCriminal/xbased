@@ -538,19 +538,23 @@ static void take(NcKernel *k, const NcThread *t, const NcWait *w, int idx)
  * its worker advances, and the worker ran 20 ms late every few frames. */
 static int g_boost_on = -1;     /* debug: NC_BOOST=0, none (comparisons) */
 
-static void boost(NcThread *t, int inc)
+/* False: no boost, or one below the thread's own. */
+static bool boost(NcThread *t, int inc)
 {
     if (g_boost_on < 0) {
         const char *e = nc_devenv("NC_BOOST");
         g_boost_on = !e || atoi(e) != 0;
     }
     if (!g_boost_on || inc <= 0 || t->no_boost || t->priority >= 16) {
-        return;
+        return false;
     }
     const int b = (t->priority + inc > 15 ? 15 : t->priority + inc) - t->priority;
-    if (b > t->boost) {
-        t->boost = b;
+    if (b < t->boost) {
+        return false;
     }
+    t->boost = b;
+    t->boost_ns = 0;
+    return true;
 }
 
 /* Ends the waits that are satisfied (inc: the signal's increment, 0 for a
@@ -588,7 +592,9 @@ static uint64_t check_waits(NcKernel *k, int inc, bool timeouts)
             take(k, t, &t->wait, idx);
             nc_context_set_gpr(&t->ctx, NC_EAX, (uint32_t)idx);
             t->state = NC_T_READY;
-            boost(t, inc);
+            if (!boost(t, inc)) {
+                nc_ps_boost_spend(k, t, NC_WAIT_COST_NS);
+            }
         } else if (t->wait.hold) {
             /* a frame latency hold: until a flip, or its deadline; the
              * thread was between two instructions, its registers stay */
@@ -609,6 +615,7 @@ static uint64_t check_waits(NcKernel *k, int inc, bool timeouts)
             /* A delay ends successfully; a wait times out. */
             nc_context_set_gpr(&t->ctx, NC_EAX, t->wait.count ? NC_STATUS_TIMEOUT : NC_STATUS_SUCCESS);
             t->state = NC_T_READY;
+            nc_ps_boost_spend(k, t, NC_WAIT_COST_NS);
         } else if (t->wait.deadline_ns && (!earliest || t->wait.deadline_ns < earliest)) {
             earliest = t->wait.deadline_ns;
         }
@@ -778,7 +785,10 @@ static void poll_spin(NcKernel *k)
  * entered from elsewhere too: Wallace & Gromit's command interpreter reads
  * each command there and loops while it is over 14, and every command's
  * code goes back to it with the next one, a few hundred times a frame.
- * Taken for passes, its commands waited a millisecond each (20 fps of 60). */
+ * Taken for passes, its commands waited a millisecond each (20 fps of 60).
+ * And before the host waits, the pass is worked out (nc_spin_goes_on): one
+ * that leaves the loop, called again and again with the same registers, has
+ * nothing to wait for. */
 /* nc_ke_spin's: the pass before (its EIP, registers, time), the wait's start,
  * and the logs (each spin-wait's EIP once, 16 of them; the refused) */
 static struct {
@@ -843,6 +853,18 @@ static bool delay_pass(NcKernel *k, NcFrame *f, uint32_t eip, const uint32_t gpr
     return true;
 }
 
+/* guest RAM for nc_spin_goes_on, by whole dwords: a byte at a page's end is
+ * read without the page after it */
+static uint32_t spin_read(void *vm, uint32_t va, unsigned n)
+{
+    const unsigned at = va & 3;
+    uint64_t v = nc_vm_rd32(vm, va - at);
+    if (at + n > 4) {
+        v |= (uint64_t)nc_vm_rd32(vm, va - at + 4) << 32;
+    }
+    return (uint32_t)(v >> 8 * at) & (n == 4 ? 0xFFFFFFFFu : (1u << 8 * n) - 1);
+}
+
 /* The spin-wait at eip ended with what it reads changed, its writer's note
  * (nc_irq_ram_written) come or not: true once ODD_WAITS in a row had none. A
  * wait that times out between the GPU's write and its note is one of those
@@ -901,6 +923,13 @@ void nc_ke_spin(NcKernel *k, NcFrame *f, uint32_t eip)
             pa[i] = nc_vm_phys(k->vm, ea[i]);
             wait = pa[i] != UINT32_MAX && pa[i] < k->vm->phys_end;
         }
+        /* (entered before the pass is worked out: a write after it is counted) */
+        const uint32_t writes = wait ? nc_irq_spin_enter(pa, n) : 0;
+        if (wait && !nc_spin_goes_on(eip, gpr, spin_read, k->vm)) {
+            nc_irq_spin_leave();
+            g_spin.eip = 0;
+            wait = false;
+        }
         if (wait) {
             bool seen = false;
             for (unsigned i = 0; i < g_spin.logged && i < 16; i++) {
@@ -920,7 +949,6 @@ void nc_ke_spin(NcKernel *k, NcFrame *f, uint32_t eip)
             }
             const uint64_t tick = nc_ke_next_tick_ns(now);      /* the tick count is read in many */
             due = due && due < tick ? due : tick;
-            const uint32_t writes = nc_irq_spin_enter(pa, n);
             uint32_t before[4];
             for (int i = 0; i < n; i++) {
                 before[i] = nc_vm_rd32(k->vm, ea[i]);
@@ -1373,24 +1401,12 @@ static uint64_t NtReleaseMutant(NcKernel *k, NcFrame *f, const uint32_t *a)
  * writes of a file associated with the port queue them as they complete
  * (io.c), PostQueuedCompletionStatus with NtSetIoCompletion. The Thing
  * creates one as it boots, and stopped there. */
-#define PORT_PACKETS 512
-typedef struct PortPacket {
-    uint32_t key, ctx, status, info;
-} PortPacket;
-typedef struct Port {
-    uint32_t obj;
-    unsigned head, n;
-    PortPacket p[PORT_PACKETS];
-} Port;
-static Port *g_ports[64];
-static unsigned g_nports;
-/* A thread's NtRemoveIoCompletion: where its packet goes (KeyContext,
- * ApcContext, IoStatusBlock). Not in the thread's state: a savestate taken
- * while a thread waits on a port wakes it with nothing written. */
-static uint32_t g_port_out[NC_MAX_THREADS][3];
+static NcPort **g_ports;
+static unsigned g_nports, g_ports_cap;
+static uint32_t g_port_out[NC_MAX_THREADS][3];  /* nc_ke_port_out */
 static unsigned g_port_dropped;     /* packets dropped, the first 8 logged */
 
-static Port *port_of(uint32_t obj)
+static NcPort *port_of(uint32_t obj)
 {
     for (unsigned i = 0; i < g_nports; i++) {
         if (g_ports[i]->obj == obj) {
@@ -1400,16 +1416,67 @@ static Port *port_of(uint32_t obj)
     return NULL;
 }
 
+NcPort *nc_ke_port(unsigned i)
+{
+    return i < g_nports ? g_ports[i] : NULL;
+}
+
+NcPort *nc_ke_port_add(uint32_t obj)
+{
+    if (g_nports == g_ports_cap) {
+        const unsigned cap = g_ports_cap ? g_ports_cap * 2 : 16;
+        NcPort **more = realloc(g_ports, cap * sizeof(*more));
+        if (!more) {
+            return NULL;
+        }
+        g_ports = more;
+        g_ports_cap = cap;
+    }
+    NcPort *p = calloc(1, sizeof(*p));
+    if (p) {
+        p->obj = obj;
+        g_ports[g_nports++] = p;
+    }
+    return p;
+}
+
+void nc_ke_port_gone(uint32_t obj)
+{
+    for (unsigned i = 0; i < g_nports; i++) {
+        if (g_ports[i]->obj == obj) {
+            free(g_ports[i]);
+            g_ports[i] = g_ports[--g_nports];
+            return;
+        }
+    }
+}
+
+void nc_ke_ports_drop(void)
+{
+    for (unsigned i = 0; i < g_nports; i++) {
+        free(g_ports[i]);
+    }
+    free(g_ports);
+    g_ports = NULL;
+    g_nports = g_ports_cap = 0;
+    memset(g_port_out, 0, sizeof(g_port_out));
+}
+
+uint32_t *nc_ke_port_out(unsigned i)
+{
+    return g_port_out[i];
+}
+
 void nc_ke_port_queue(NcKernel *k, uint32_t obj, uint32_t key, uint32_t ctx, uint32_t status, uint32_t info)
 {
-    Port *p = port_of(obj);
-    if (!p || p->n == PORT_PACKETS) {
+    NcPort *p = port_of(obj);
+    if (!p || p->n == NC_PORT_PACKETS) {
         if (g_port_dropped++ < 8) {
             nc_log("xbased-native", "ke: completion port %08x %s: packet dropped", obj, p ? "full" : "unknown");
         }
         return;
     }
-    p->p[(p->head + p->n++) % PORT_PACKETS] = (PortPacket){key, ctx, status, info};
+    p->p[(p->head + p->n++) % NC_PORT_PACKETS] = (NcPortPacket){key, ctx, status, info};
     set_signal_state(k, obj, (int32_t)p->n);
     signaled(k, SIGNAL_INCREMENT);
 }
@@ -1417,12 +1484,12 @@ void nc_ke_port_queue(NcKernel *k, uint32_t obj, uint32_t key, uint32_t ctx, uin
 /* A wait on the port satisfied: its first packet to the thread. */
 static void port_take(NcKernel *k, const NcThread *t, uint32_t obj)
 {
-    Port *p = port_of(obj);
+    NcPort *p = port_of(obj);
     if (!p || !p->n) {
         return;
     }
-    const PortPacket pk = p->p[p->head];
-    p->head = (p->head + 1) % PORT_PACKETS;
+    const NcPortPacket pk = p->p[p->head];
+    p->head = (p->head + 1) % NC_PORT_PACKETS;
     p->n--;
     set_signal_state(k, obj, (int32_t)p->n);
     const uint32_t *out = g_port_out[t - k->threads];
@@ -1448,18 +1515,11 @@ static uint32_t port_handle(NcKernel *k, uint32_t handle)
 /* NtCreateIoCompletion(IoCompletionHandle, DesiredAccess, ObjectAttributes, Count) */
 static uint64_t NtCreateIoCompletion(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
-    if (g_nports == sizeof(g_ports) / sizeof(g_ports[0])) {
+    const uint32_t obj = nc_ob_create(k, NC_OB_IOCOMPLETION, NC_PORT_SIZE);
+    if (!obj || !nc_ke_port_add(obj)) {
         return NC_STATUS_INSUFFICIENT_RESOURCES;
     }
-    Port *p = calloc(1, sizeof(*p));
-    const uint32_t obj = p ? nc_ob_create(k, NC_OB_IOCOMPLETION, 0x28) : 0;
-    if (!obj) {
-        free(p);
-        return NC_STATUS_INSUFFICIENT_RESOURCES;
-    }
-    init_header(k, obj, OBJ_QUEUE, 10, 0);
-    p->obj = obj;
-    g_ports[g_nports++] = p;
+    init_header(k, obj, OBJ_QUEUE, NC_PORT_SIZE / 4, 0);
     const uint32_t h = nc_ob_handle(k, obj, NC_OB_IOCOMPLETION);
     if (!h) {
         return NC_STATUS_INSUFFICIENT_RESOURCES;  /* the handle table full */
@@ -1497,7 +1557,7 @@ static uint64_t NtSetIoCompletion(NcKernel *k, NcFrame *f, const uint32_t *a)
 static uint64_t NtQueryIoCompletion(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     const uint32_t obj = port_handle(k, a[0]);
-    const Port *p = obj ? port_of(obj) : NULL;
+    const NcPort *p = obj ? port_of(obj) : NULL;
     if (!p) {
         return NC_STATUS_INVALID_HANDLE;
     }
@@ -2118,12 +2178,7 @@ void nc_ke_end(void)
     memset(g_odd, 0, sizeof(g_odd));
     memset(&g_delay, 0, sizeof(g_delay));
     g_semaphore_told = false;
-    for (unsigned i = 0; i < g_nports; i++) {
-        free(g_ports[i]);
-        g_ports[i] = NULL;
-    }
-    g_nports = 0;
-    memset(g_port_out, 0, sizeof(g_port_out));
+    nc_ke_ports_drop();
     g_port_dropped = 0;
 }
 

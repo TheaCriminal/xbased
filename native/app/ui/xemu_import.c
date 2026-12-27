@@ -11,7 +11,7 @@
  * key, data), the title key being HMAC-SHA1(certificate key, the XBE
  * certificate's signature key)[0:16]; locked to the console = HMAC-SHA1(HD
  * key, roamable). Downloaded content's ContentMeta.xbx: HMAC-SHA1(HMAC-SHA1
- * (HD key, title id), its header). xbased's kernel signs as a console whose
+ * (HD key, its folder's title id), its header). xbased's kernel signs as a console whose
  * title keys are zero and whose HD key is its EEPROM's (native/kernel/ex.c,
  * nc_kernel_set_hd_key). A signature is looked for where games put it (the
  * start, 4, the end, the end before padding, a .sig file beside) and
@@ -36,16 +36,13 @@
 
 #include <SDL3/SDL.h>
 #include <ctype.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
-#ifdef _WIN32
-#include <sys/utime.h>
-#else
-#include <utime.h>
-#endif
 
 /* raw deflate, for a qcow2 image's compressed clusters */
 #define STB_IMAGE_IMPLEMENTATION
@@ -641,7 +638,10 @@ static FxEntry *fatx_list(Fatx *f, uint32_t first, int *n)
             e->attr = buf[o + 1];
             e->first = rd32le(buf + o + 0x2C);
             e->size = rd32le(buf + o + 0x30);
-            e->written = rd32le(buf + o + 0x34);
+            e->written = rd32le(buf + o + 0x38);    /* 0x34 is when it was made */
+            if (!e->written) {
+                e->written = rd32le(buf + o + 0x34);
+            }
         }
     }
 done:
@@ -713,13 +713,19 @@ static void add_title(Run *r, uint32_t id)
     }
 }
 
-static void set_time(const char *path, uint32_t fat)
+/* A file's date, or a folder's once its contents are in: a title lists its
+ * saves by their folders' (#646) */
+static void set_date(const char *path, time_t t)
 {
-    const time_t t = fat_time(fat);
     if (t > 0) {
-        struct utimbuf u = {t, t};
-        utime(path, &u);
+        const struct timespec ts[2] = {{.tv_sec = t}, {.tv_sec = t}};
+        utimensat(AT_FDCWD, path, ts, 0);
     }
+}
+
+static time_t date_of(const SDL_PathInfo *pi)
+{
+    return (time_t)(pi->modify_time / 1000000000);
 }
 
 /* A FATX tree (dir's first cluster) into host folder to; rel the path from
@@ -743,6 +749,7 @@ static void copy_tree(Run *r, uint32_t first, const char *to, const char *rel, i
         snprintf(rp, sizeof(rp), "%s/%s", rel, name);
         if (e[i].attr & 0x10) {
             copy_tree(r, e[i].first, p, rp, depth + 1);
+            set_date(p, fat_time(e[i].written));
             continue;
         }
         SDL_IOStream *out = SDL_IOFromFile(p, "wb");
@@ -764,7 +771,7 @@ static void copy_tree(Run *r, uint32_t first, const char *to, const char *rel, i
             left -= k;
         }
         SDL_CloseIO(out);
-        set_time(p, e[i].written);
+        set_date(p, fat_time(e[i].written));
         if (r->nfiles < MAX_FILES) {
             snprintf(r->files[r->nfiles++], sizeof(r->files[0]), "%s", rp);
         } else {
@@ -1066,9 +1073,7 @@ static void write_bytes(const char *p, uint32_t off, const uint8_t *b, size_t le
         SDL_CloseIO(io);
     }
     if (dated) {
-        const time_t t = (time_t)(pi.modify_time / 1000000000);
-        struct utimbuf u = {t, t};
-        utime(p, &u);
+        set_date(p, date_of(&pi));
     }
 }
 
@@ -1077,25 +1082,30 @@ static void write_at(const char *p, uint32_t off, const uint8_t sig[20])
     write_bytes(p, off, sig, 20);
 }
 
-/* ContentMeta.xbx: its header [0x14, header size) signed at 0 with
- * HMAC(HMAC(HD key, title id at 0x24), header). */
-static bool resign_content(const char *p, const uint8_t *d, size_t n, const Keys *k, bool to_xemu)
+/* A download's signature (its ContentMeta.xbx's first 20 bytes): its header
+ * [0x14, header size) under HMAC(HD key, title id). The title is its TDATA
+ * folder's, which a game and the console's dashboard check it with; the one
+ * its header names (0x24) can be another. False: no header there. */
+static bool content_sig(const uint8_t hd[16], uint32_t title, const uint8_t *d, size_t n, uint8_t sig[20])
 {
-    if (n < 0x28) {
-        return false;
-    }
-    const uint32_t size = rd32le(d + 0x18);
+    const uint32_t size = n >= 0x28 ? rd32le(d + 0x18) : 0;
     if (size <= 0x14 || size > n) {
         return false;
     }
-    uint8_t ck[20], sig[20];
-    hmac(to_xemu ? k->dst_hd : k->src_hd, 16, d + 0x24, 4, ck);
+    const uint8_t id[4] = {(uint8_t)title, (uint8_t)(title >> 8), (uint8_t)(title >> 16), (uint8_t)(title >> 24)};
+    uint8_t ck[20];
+    hmac(hd, 16, id, 4, ck);
     hmac(ck, 20, d + 0x14, size - 0x14, sig);
-    if (memcmp(d, sig, 20)) {
+    return true;
+}
+
+static bool resign_content(const char *p, const uint8_t *d, size_t n, uint32_t title, const Keys *k, bool to_xemu)
+{
+    uint8_t sig[20];
+    if (!content_sig(to_xemu ? k->dst_hd : k->src_hd, title, d, n, sig) || memcmp(d, sig, 20)) {
         return false;
     }
-    hmac(to_xemu ? k->src_hd : k->dst_hd, 16, d + 0x24, 4, ck);
-    hmac(ck, 20, d + 0x14, size - 0x14, sig);
+    content_sig(to_xemu ? k->src_hd : k->dst_hd, title, d, n, sig);
     write_at(p, 0, sig);
     return true;
 }
@@ -1543,7 +1553,7 @@ static void resign(Run *r, const char *root, Keys *k, XiReport *rep, bool to_xem
             continue;
         }
         if (!SDL_strcasecmp(base_name(rel), "ContentMeta.xbx")) {
-            if (resign_content(p, d, n, k, to_xemu)) {
+            if (resign_content(p, d, n, tid, k, to_xemu)) {
                 rep->resigned++;
                 LOG("%s: content signature replaced\n", rel);
             } else {
@@ -2023,6 +2033,7 @@ static void copy_host_tree(Run *r, const char *from, const char *to, const char 
         }
         if (pi.type == SDL_PATHTYPE_DIRECTORY) {
             copy_host_tree(r, src, dst, rp, depth + 1);
+            set_date(dst, date_of(&pi));
             continue;
         }
         if (pi.type != SDL_PATHTYPE_FILE || pi.size > MAX_FILE) {
@@ -2038,9 +2049,7 @@ static void copy_host_tree(Run *r, const char *from, const char *to, const char 
             snprintf(r->err, sizeof(r->err), "%s can't be written", dst);
         }
         SDL_free(d);
-        const time_t t = (time_t)(pi.modify_time / 1000000000);
-        struct utimbuf u = {t, t};
-        utime(dst, &u);
+        set_date(dst, date_of(&pi));
         if (r->nfiles < MAX_FILES) {
             snprintf(r->files[r->nfiles++], sizeof(r->files[0]), "%s", rp);
         } else {
@@ -2352,6 +2361,7 @@ static void copy_content_tree(Run *r, const char *from, const char *to, int dept
         }
         if (pi.type == SDL_PATHTYPE_DIRECTORY) {
             copy_content_tree(r, src, dst, depth + 1);
+            set_date(dst, date_of(&pi));
             continue;
         }
         if (pi.type != SDL_PATHTYPE_FILE) {
@@ -2362,9 +2372,7 @@ static void copy_content_tree(Run *r, const char *from, const char *to, int dept
             snprintf(r->err, sizeof(r->err), "%s can't be written", dst);
             break;
         }
-        const time_t t = (time_t)(pi.modify_time / 1000000000);
-        struct utimbuf u = {t, t};
-        utime(dst, &u);
+        set_date(dst, date_of(&pi));
         r->nfiles++;
     }
     SDL_free(names);
@@ -2515,64 +2523,63 @@ bool xi_take_report(XiReport *out)
 
 /* ------------------------------------------------------------ downloads */
 
-/* ContentMeta.xbx files under dir, depth levels down: each one signed for
- * this console (HMAC(HMAC(HD key, its title id at 0x24), its header) at 0),
- * re-signed where it isn't. */
-static int resign_tree(const char *dir, int depth, const uint8_t hd[16])
+typedef struct {
+    uint8_t hd[16];
+    uint32_t only, title;   /* the title asked for (0: every one's); the one being signed */
+    int depth, done;        /* folders still to go down; how many were re-signed */
+} Signing;
+
+/* a title's folder in TDATA: each ContentMeta.xbx in it, three folders down
+ * at most, signed for this console where it isn't, and marked as installed
+ * (0x20), as the console leaves one it installs. A download taken from the
+ * disc it came on isn't: signed so, the dashboard showed ToeJam & Earl III's
+ * with an arrow instead of a tick, and the game refused them (#633). */
+static SDL_EnumerationResult SDLCALL sign_in(void *ud, const char *dir, const char *name)
 {
-    int done = 0, n = 0;
-    char **names = SDL_GlobDirectory(dir, NULL, 0, &n);
-    for (int i = 0; names && i < n; i++) {
-        char p[1400];
-        snprintf(p, sizeof(p), "%s/%s", dir, names[i]);
-        SDL_PathInfo pi;
-        if (!SDL_GetPathInfo(p, &pi)) {
-            continue;
-        }
-        if (pi.type == SDL_PATHTYPE_DIRECTORY && depth > 0) {
-            done += resign_tree(p, depth - 1, hd);
-            continue;
-        }
-        if (pi.type != SDL_PATHTYPE_FILE || SDL_strcasecmp(names[i], "ContentMeta.xbx")) {
-            continue;
-        }
+    Signing *s = ud;
+    char p[1400];
+    snprintf(p, sizeof(p), "%s%s", dir, name);
+    if (!SDL_strcasecmp(name, "ContentMeta.xbx")) {
         size_t len = 0;
-        uint8_t *d = load(p, &len);
-        const uint32_t size = d && len >= 0x28 ? rd32le(d + 0x18) : 0;
-        if (size > 0x14 && size <= len) {
-            uint8_t ck[20], sig[20];
-            hmac(hd, 16, d + 0x24, 4, ck);
-            hmac(ck, 20, d + 0x14, size - 0x14, sig);
-            if (memcmp(d, sig, 20)) {
-                write_at(p, 0, sig);
-                done++;
-            }
+        uint8_t *d = load(p, &len), sig[20];
+        if (d && len >= 0x24 && !memcmp(d + 0x14, "XCSF", 4)) {
+            d[0x20] |= 1;
+        }
+        if (d && content_sig(s->hd, s->title, d, len, sig) && memcmp(d, sig, 20)) {
+            memcpy(d, sig, 20);
+            write_bytes(p, 0, d, 0x24);
+            s->done++;
         }
         SDL_free(d);
+    } else if (s->depth > 0 && is_dir(p)) {
+        s->depth--;
+        SDL_EnumerateDirectory(p, sign_in, s);
+        s->depth++;
     }
-    SDL_free(names);
-    return done;
+    return SDL_ENUM_CONTINUE;
+}
+
+static SDL_EnumerationResult SDLCALL sign_title(void *ud, const char *dir, const char *name)
+{
+    Signing *s = ud;
+    s->title = hex8(name) ? (uint32_t)strtoul(name, NULL, 16) : 0;     /* (its letters in either case) */
+    if (s->title && (!s->only || s->title == s->only)) {
+        char p[1300];
+        snprintf(p, sizeof(p), "%s%s", dir, name);
+        s->depth = 3;
+        SDL_EnumerateDirectory(p, sign_in, s);
+    }
+    return SDL_ENUM_CONTINUE;
 }
 
 int xi_resign_downloads(const char *hdd, uint32_t title_id)
 {
     char tdata[1200];
     snprintf(tdata, sizeof(tdata), "%s/Partition1/TDATA", hdd);
-    char want[16];
-    snprintf(want, sizeof(want), "%08x", title_id);
-    uint8_t hd[16];
-    native_hd_key(hdd, hd);
-    int done = 0, n = 0;
-    char **names = SDL_GlobDirectory(tdata, NULL, 0, &n);
-    for (int i = 0; names && i < n; i++) {
-        if (!SDL_strcasecmp(names[i], want)) {     /* the folder's name in either case */
-            char p[1300];
-            snprintf(p, sizeof(p), "%s/%s", tdata, names[i]);
-            done += resign_tree(p, 3, hd);
-        }
-    }
-    SDL_free(names);
-    return done;
+    Signing s = {.only = title_id};
+    native_hd_key(hdd, s.hd);
+    SDL_EnumerateDirectory(tdata, sign_title, &s);
+    return s.done;
 }
 
 /* ------------------------------------------------------------ memory unit */

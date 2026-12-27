@@ -30,6 +30,7 @@
 #include "native/app/ui/dash.h"
 #include "native/app/ui/i18n.h"
 #include "native/app/ui/input_map.h"
+#include "native/app/ui/rawpad.h"
 #include "native/app/ui/library.h"
 #include "native/app/ui/pointer.h"
 #include "native/app/ui/ui.h"
@@ -102,6 +103,10 @@
 #include "native/core/props.h"
 #include <unistd.h>
 
+#ifdef __APPLE__
+#include "native/app/mac/mac_box.h"
+#include "native/app/mac/og_pad.h"
+#endif
 #include "native/app/desk.h"   /* windows.h, or its few calls over POSIX */
 #ifdef _WIN32
 #include <shellapi.h>
@@ -526,6 +531,9 @@ static _Noreturn void app_exit(int code)
 #ifdef XBASED_UWP
     dash_save_wait();       /* the settings the in-game menu saved: written */
 #endif
+#ifdef __APPLE__
+    og_pad_stop();
+#endif
     xs_wl_settle();
     fflush(NULL);
 #ifdef XBASED_SOLE_APP
@@ -763,7 +771,7 @@ static void wheels_changed(void)
 
 static void pad_added(SDL_JoystickID id)
 {
-    if (wh_is_wheel(id)) {
+    if (wh_is_wheel(id) || rp_waits(id)) {
         return;     /* a wheel SDL has a gamepad mapping for: read as a wheel (wheels_changed) */
     }
     for (unsigned i = 0; i < 4; i++) {
@@ -783,70 +791,13 @@ static void pad_added(SDL_JoystickID id)
     }
 }
 
-/* A joystick SDL has no gamepad mapping for (the generic DirectInput pads):
- * the usual layout of those (buttons 0-3 the face buttons, 4-5 the
- * shoulders, 6-7 the triggers, 8-9 Back and Start, 10-11 the sticks'
- * clicks, the hat the d-pad, axes 0-1 and 2-3 the sticks), so it becomes a
- * gamepad. gamecontrollerdb.txt beside the executable, if there, has the
- * right one for many more. */
-/* Not a controller though it comes up as a joystick: a keyboard's or mouse's
- * extra interfaces (System Control, Consumer Control, a knob), touchpads,
- * pen tablets; or a device with too few buttons for a pad. Given the generic
- * layout, a Keychron keyboard's System Control took player 2, its resting
- * axis held a direction, and the Tony Hawk games, which read every port,
- * turned their menus by themselves (#581). */
-static bool not_a_controller(SDL_JoystickID id, const char *name)
-{
-    static const char *const words[] = {"keyboard", "mouse", "system control", "consumer control",
-                                        "touchpad", "trackpad", "wacom", "stylus"};
-    char low[128];
-    size_t n = 0;
-    for (; name && name[n] && n + 1 < sizeof(low); n++) {
-        low[n] = (char)tolower((unsigned char)name[n]);
-    }
-    low[n] = 0;
-    for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
-        if (strstr(low, words[i])) {
-            return true;
-        }
-    }
-    SDL_Joystick *j = SDL_OpenJoystick(id);
-    if (!j) {
-        return true;
-    }
-    const int buttons = SDL_GetNumJoystickButtons(j);
-    const int axes = SDL_GetNumJoystickAxes(j);
-    const int hats = SDL_GetNumJoystickHats(j);
-    SDL_CloseJoystick(j);
-    /* (a dance mat or an arcade panel: its directions buttons too, 8 and more) */
-    return buttons < 4 || (axes < 2 && hats < 1 && buttons < 8);
-}
-
 static void joystick_added(SDL_JoystickID id)
 {
     if (wh_is_wheel(id)) {
         wheels_changed();   /* a wheel: read raw, never the generic gamepad layout (#556) */
         return;
     }
-    if (SDL_IsGamepad(id)) {
-        return;
-    }
-    char guid[64];
-    SDL_GUIDToString(SDL_GetJoystickGUIDForID(id), guid, sizeof(guid));
-    const char *name = SDL_GetJoystickNameForID(id);
-    if (not_a_controller(id, name)) {
-        nc_log("xbased-app", "joystick \"%s\" (%s) left out: not a controller", name ? name : "?", guid);
-        return;
-    }
-    char map[512];
-    snprintf(map, sizeof(map),
-             "%s,%s,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,"
-             "back:b8,start:b9,leftstick:b10,rightstick:b11,dpup:h0.1,dpright:h0.2,dpdown:h0.4,dpleft:h0.8,"
-             "leftx:a0,lefty:a1,rightx:a2,righty:a3,",
-             guid, name ? name : "Joystick");
-    nc_log("xbased-app", "joystick without a gamepad mapping: \"%s\" (%s); the generic layout given", name ? name : "?",
-           guid);
-    SDL_AddGamepadMapping(map); /* a gamepad now: SDL_EVENT_GAMEPAD_ADDED follows */
+    rp_look();              /* one without a gamepad mapping: a gamepad once it's used (rawpad.h) */
 }
 
 static void pad_removed(SDL_JoystickID id)
@@ -885,6 +836,7 @@ static void pads_resync(void)
     }
     SDL_free(ids);
     wh_sync();
+    rp_look();
     pads_changed();
 }
 
@@ -1079,9 +1031,10 @@ static struct {
 } g_dev_gun;
 #endif
 
-/* the pointer's spot on the whole frame, -1..1 each way (y down), past
- * that over the bars beside it: false none (not over the window) */
-static bool gun_mouse_xy(float *x, float *y)
+/* the pointer's spot on the whole frame, -1..1 each way (y down); *seen: over
+ * the part of it in sight, not the bars beside it nor what a crop or overscan
+ * hides. False none (not over the window) */
+static bool gun_mouse_xy(float *x, float *y, bool *seen)
 {
     float w = 0, h = 0, top = 0;
     if (g_play_win) {
@@ -1094,20 +1047,24 @@ static bool gun_mouse_xy(float *x, float *y)
     if (g_gun.mx < 0 || w <= 0 || h <= 0) {
         return false;
     }
-    float r[4];
+    float r[4], s[4];
     hle_present_frame_rect(r);
+    hle_present_frame_sight(s);
     if (r[2] <= r[0] || r[3] <= r[1]) {
         return false;
     }
-    *x = ((g_gun.mx + 0.5f) / w * 2.0f - 1.0f - r[0]) / (r[2] - r[0]) * 2.0f - 1.0f;
-    *y = ((g_gun.my - top + 0.5f) / h * 2.0f - 1.0f - r[1]) / (r[3] - r[1]) * 2.0f - 1.0f;
+    const float wx = (g_gun.mx + 0.5f) / w * 2.0f - 1.0f, wy = (g_gun.my - top + 0.5f) / h * 2.0f - 1.0f;
+    *x = (wx - r[0]) / (r[2] - r[0]) * 2.0f - 1.0f;
+    *y = (wy - r[1]) / (r[3] - r[1]) * 2.0f - 1.0f;
+    *seen = wx >= s[0] && wx <= s[2] && wy >= s[1] && wy <= s[3] && fabsf(*x) <= 1.0f && fabsf(*y) <= 1.0f;
     return true;
 }
 
-/* ... on the frame: false off it */
+/* ... on what is seen of the frame: false off it */
 static bool gun_mouse_at(float *x, float *y)
 {
-    return gun_mouse_xy(x, y) && *x >= -1.0f && *x <= 1.0f && *y >= -1.0f && *y <= 1.0f;
+    bool seen;
+    return gun_mouse_xy(x, y, &seen) && seen;
 }
 
 /* No pointer while the mouse aims, its sight instead (the run's own
@@ -1287,10 +1244,11 @@ static bool gun_sights(bool draw)
         float x = g_gun.sx[p], y = g_gun.sy[p];
         bool off = g_gun.off[p];
         if (!g_gun.stick[p]) {
-            if (!g_gun.mouse || g_gun.mp != p || !gun_mouse_xy(&x, &y)) {
+            bool seen;
+            if (!g_gun.mouse || g_gun.mp != p || !gun_mouse_xy(&x, &y, &seen)) {
                 continue;
             }
-            off |= x < -1.0f || x > 1.0f || y < -1.0f || y > 1.0f;  /* (over the bars beside the frame) */
+            off |= !seen;   /* (over the bars beside the frame) */
         }
         any = true;
         if (!draw) {
@@ -1859,8 +1817,8 @@ static void screenshot_end(void)
 static bool g_fx = true;        /* ui.fx: the transitions */
 static UiTex *g_hold;           /* the picture the run before this one left (run_end) */
 /* where the window had it, and the part of it in sight (hle_present_frame_rect,
- * _clip): over the whole window a 4:3 game's came out stretched for a moment (#860) */
-static float g_hold_at[4], g_hold_clip[2], g_hold_next_at[4], g_hold_next_clip[2];
+ * _sight): over the whole window a 4:3 game's came out stretched for a moment (#860) */
+static float g_hold_at[4], g_hold_in[4], g_hold_next_at[4], g_hold_next_in[4];
 static int g_boot;              /* 0 before the first frame, 1 coming in, 2 done */
 static double g_boot_t0;
 static bool g_ov_up;            /* an overlay of the window loop's is set */
@@ -2102,7 +2060,7 @@ static void overlay_tick(void)
         /* the game's image read into memory before it boots (#696): how far */
         ui_begin();
         if (g_hold) {
-            ui_fill_at(g_hold, g_hold_at, g_hold_clip[0], g_hold_clip[1], UI_WHITE);
+            ui_fill_at(g_hold, g_hold_at, g_hold_in, UI_WHITE);
             ui_rect(0, 0, ui_w(), ui_h(), (UiColor){0, 0, 0, 150});
         }
         const float w = 420, x = (ui_w() - w) / 2, y = ui_h() - 120;
@@ -2120,7 +2078,7 @@ static void overlay_tick(void)
         if (!shown && (g_hold || g_fx)) {
             ui_begin();
             if (g_hold) {
-                ui_fill_at(g_hold, g_hold_at, g_hold_clip[0], g_hold_clip[1], UI_WHITE);
+                ui_fill_at(g_hold, g_hold_at, g_hold_in, UI_WHITE);
                 /* a while on: darker, and the console's ring turning */
                 const float d = (float)(now - 0.8);
                 if (d > 0) {
@@ -2148,7 +2106,7 @@ static void overlay_tick(void)
             ui_begin();
             if (g_hold) {
                 ui_fill(ui_scene(false), UI_WHITE);
-                ui_fill_at(g_hold, g_hold_at, g_hold_clip[0], g_hold_clip[1], ui_alpha(UI_WHITE, 1 - k));
+                ui_fill_at(g_hold, g_hold_at, g_hold_in, ui_alpha(UI_WHITE, 1 - k));
             } else {
                 ui_fx_flash_in(ui_scene(false), k, (UiColor){255, 255, 255, 230});
             }
@@ -3420,7 +3378,7 @@ static void run_reset(void)
     ui_texture_free(g_hold);    /* (a run that ended before its core started kept it) */
     g_hold = g_hold_next;   /* the run before's last picture (run_end), under this one's start */
     memcpy(g_hold_at, g_hold_next_at, sizeof(g_hold_at));
-    memcpy(g_hold_clip, g_hold_next_clip, sizeof(g_hold_clip));
+    memcpy(g_hold_in, g_hold_next_in, sizeof(g_hold_in));
     g_hold_next = NULL;
     nc_present_run_reset();     /* the picture's settings: each game's own */
     hle_present_set_vsync(1);
@@ -3436,6 +3394,18 @@ static void run_reset(void)
 static SDL_AtomicInt g_end_armed;
 static uint64_t g_end_by;
 
+/* fatal_box off the window's thread, which is the one that doesn't answer */
+static void watch_box(const char *title, const char *msg)
+{
+#ifdef XBASED_UWP
+    uwp_message(title, msg, 60);
+#elif defined(__APPLE__)
+    mac_box(title, msg, 60);
+#else
+    fatal_box(title, msg);
+#endif
+}
+
 static int SDLCALL end_watch(void *arg)
 {
     (void)arg;
@@ -3445,7 +3415,7 @@ static int SDLCALL end_watch(void *arg)
             const char *at = nc_core_end_step;
             nc_log("xbased-app", "the run's end didn't finish in %d s, stuck at %s", END_WAIT_MS / 1000,
                    at ? at : "the game's CPU stopping");
-            fatal_box("xbased", "The game didn't stop in time, so xbased has to close. The log says where it stopped.");
+            watch_box("xbased", "The game didn't stop in time, so xbased has to close. The log says where it stopped.");
             app_exit(1);
         }
     }
@@ -3485,7 +3455,7 @@ static void run_end(void)
     if (g_next.kind == NEXT_AGAIN && ui_is_overlay()) {
         g_hold_next = ui_texture_screen();  /* (NULL: none) */
         hle_present_frame_rect(g_hold_next_at);
-        hle_present_frame_clip(&g_hold_next_clip[0], &g_hold_next_clip[1]);
+        hle_present_frame_sight(g_hold_next_in);
     }
     if (g_hold) {
         ui_texture_free(g_hold);
@@ -3718,11 +3688,16 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
             nc_log("xbased-app", "game cache (partitions 3 to 5) cleared: %d file(s) removed", n < 0 ? 0 : n);
         }
     }
-    if (g_title_id) {
-        /* downloaded content and title updates copied in by hand: signed for this console */
+    if (!anim) {
+        /* downloaded content and title updates copied in by hand: signed for
+         * this console. With no title of its own (the console's dashboard),
+         * every title's: it lists them, and starts any game (ToeJam & Earl III
+         * leaves a mark in the ones it once refused and never looks at them
+         * again, #633) */
         const int resigned = xi_resign_downloads(hdd, g_title_id);
         if (resigned) {
-            nc_log("xbased-app", "%d downloaded content file(s) of %08x re-signed for this console", resigned, g_title_id);
+            nc_log("xbased-app", "%d downloaded content file(s) (title %08x, 0: all) re-signed for this console", resigned,
+                   g_title_id);
         }
     }
     nc_io_set_hdd_root(hdd);
@@ -4098,6 +4073,7 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
                 break;
             case SDL_EVENT_JOYSTICK_REMOVED:
                 wheels_changed();
+                rp_look();
                 break;
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
                 g_nw.width = ev.window.data1;
@@ -4167,6 +4143,7 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
                 break;
             }
         }
+        rp_tick();
         play_pointer_tick();
         nc_auto_tick();
         ff_tick();
@@ -4430,6 +4407,21 @@ static void pad_mappings(void)
  * in-game menu, the transitions, the notices) as its overlay. */
 static SDL_Window *window_up(bool game)
 {
+    char fonts[MAX_PATH + 16];
+    snprintf(fonts, sizeof(fonts), "%sfonts/", g_exe_dir);
+#if !defined(XBASED_UWP) && !defined(__ANDROID__)
+    {
+        /* the program without the rest of its download (opened inside the
+         * zip, or copied by itself): it couldn't write a word */
+        char font[MAX_PATH + 40];
+        snprintf(font, sizeof(font), "%sPlay-Regular.ttf", fonts);
+        if (!SDL_GetPathInfo(font, NULL)) {
+            fatal_box("xbased", "The files that come with xbased aren't next to it (its \"fonts\" folder is missing).\n\n"
+                      "Unpack the whole download into a folder and open xbased from there.");
+            return NULL;
+        }
+    }
+#endif
 #ifdef _WIN32
     const SDL_WindowFlags vk_flag = 0;            /* the presenter makes its own Win32 surface */
 #else
@@ -4494,8 +4486,7 @@ static SDL_Window *window_up(bool game)
 #endif
     /* the GPU's device and the presenter, once: the dashboard and every game
      * draw through them */
-    char fonts[MAX_PATH + 16], why[512] = "";
-    snprintf(fonts, sizeof(fonts), "%sfonts/", g_exe_dir);
+    char why[512] = "";
     bool gpu;
 #if defined(_WIN32) && !defined(XBASED_UWP)
     if (g_gpu_early.on) {
@@ -4697,9 +4688,9 @@ int main(int argc, char *argv[])
     SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "pulseaudio,pipewire,alsa");
 #endif
 #ifdef __ANDROID__
-    /* the screen held sideways (either way); Android's back a key of the
-     * app's (the dashboard's Back, the game's menu), not the activity's end */
-    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+    /* Android's back a key of the app's (the dashboard's Back, the game's
+     * menu), not the activity's end (the screen's orientation: the
+     * activity's, XbasedActivity.setOrientationBis) */
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
     /* a mouse (DeX, a Chromebook) only a mouse: SDL makes fingers of it too
      * on phones, and each click counted twice */
@@ -4740,6 +4731,9 @@ int main(int argc, char *argv[])
 #endif
 #if !defined(_WIN32) || defined(XBASED_UWP)
     pad_mappings();
+#endif
+#ifdef __APPLE__
+    og_pad_start();
 #endif
     bool app_type = false;
 #ifdef XBASED_UWP

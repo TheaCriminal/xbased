@@ -536,6 +536,25 @@ static void rows_graphics(List *l)
 #endif
 }
 
+#ifdef __ANDROID__
+/* The screen's orientation (#915), for the menus and the games alike: held
+ * sideways the usual way, or always the other way up (a phone whose
+ * auto-rotate is off never turned there). XbasedActivity's start reads it
+ * by itself; a change here is told at once. */
+static void row_phone_turn(List *l)
+{
+    static const char *const tv[] = {"landscape", "reversed"};
+    const char *tn[] = {T(S_PHONE_LANDSCAPE), T(S_PHONE_REVERSED)};
+    opt_choice(l, S_PHONE_TURN, "android.orientation", tv, tn, 2, "landscape");
+    static char told[16];
+    const char *v = cfg_get(&D.global, "android.orientation");
+    if (strcmp(told, v ? v : tv[0])) {
+        snprintf(told, sizeof(told), "%s", v ? v : tv[0]);
+        nc_android_bool_arg("turnScreen", told);
+    }
+}
+#endif
+
 /* The picture on the display: full screen or a window, full screen at the
  * panel's highest refresh a multiple of 60 Hz (win_main.c fs_mode),
  * V-Sync and the limit of the games set to Uncapped (never under 60: the
@@ -553,6 +572,7 @@ static void rows_display(List *l)
 #endif
 #ifdef __ANDROID__
     if (!D.editing_game) {
+        row_phone_turn(l);
         /* the screen's mode and the clocks (XbasedActivity.displayPrefs, at
          * its start: the global settings only) */
         static const char *const rv[] = {"auto", "system"};

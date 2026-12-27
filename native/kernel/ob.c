@@ -242,7 +242,7 @@ void nc_ob_forget(void)
 
 static bool freeable(enum NcObType type)
 {
-    return type == NC_OB_FILE || type == NC_OB_SYMLINK || type == NC_OB_TIMER;
+    return type == NC_OB_FILE || type == NC_OB_SYMLINK || type == NC_OB_TIMER || type == NC_OB_IOCOMPLETION;
 }
 
 static enum NcObType type_of(NcKernel *k, uint32_t object)
@@ -281,6 +281,14 @@ static void release(NcKernel *k, uint32_t object, enum NcObType type)
             return;
         }
         nc_timer_forget(k, object);
+    } else if (type == NC_OB_IOCOMPLETION) {
+        /* A port goes with its last handle and the last file it's for.
+         * There was room for 64 in a run and none ever went: The Thing makes
+         * one for each file it opens, two for each level it loads. */
+        if (nc_ke_object_waited(k, object)) {
+            return;
+        }
+        nc_ke_port_gone(object);
     }
     nc_vm_wr32(k->vm, hdr + 0x8, 0);    /* a stale lookup of it fails the type check */
     k->pool_ob -= OB_HEADER + g_ob_size[type];

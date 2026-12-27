@@ -216,10 +216,20 @@ static struct FsCache {
 } g_fs_cache[MAX_FILES];
 /* Each open file's I/O completion port (FileCompletionInformation): its
  * object and key, where its reads and writes queue a packet as they
- * complete; not kept in states. */
-static struct FilePort {
-    uint32_t port, key;
-} g_file_port[MAX_FILES];
+ * complete; in a state with the ports (PORT). */
+static NcFilePort g_file_port[MAX_FILES];
+
+NcFilePort *nc_io_file_port(unsigned i)
+{
+    return i < MAX_FILES ? &g_file_port[i] : NULL;
+}
+
+int nc_io_async_slot(NcKernel *k, uint32_t object)
+{
+    const uint32_t i = nc_vm_rd32(k->vm, object + FO_INDEX);
+    return i < MAX_FILES && g_files[i].used && g_files[i].async ? (int)i : -1;
+}
+
 typedef struct NcLink {
     char name[64];
     char target[256];
@@ -691,7 +701,7 @@ static NcFile *file_new(void)
         if (!g_files[i].used) {
             memset(&g_files[i], 0, sizeof(g_files[i]));
             g_fs_cache[i] = (struct FsCache){0};
-            g_file_port[i] = (struct FilePort){0};
+            g_file_port[i] = (NcFilePort){0};
             g_files[i].used = true;
             g_files[i].fd = -1;
             return &g_files[i];
@@ -1020,6 +1030,10 @@ void nc_io_close(NcKernel *k, uint32_t object)
         free(nf->listing);
         nf->listing = NULL;
         nf->used = false;
+        if (g_file_port[i].port) {
+            nc_ob_dereference(k, g_file_port[i].port);
+            g_file_port[i] = (NcFilePort){0};
+        }
     }
 }
 
@@ -1043,10 +1057,10 @@ static void io_status(NcKernel *k, uint32_t iosb, uint32_t status, uint32_t info
  * IopCompleteRequest, an overlapped one on a file associated with a port,
  * with no APC routine and an ApcContext (XAPI passes the OVERLAPPED there,
  * NULL for an event handle with its low bit set). */
-static const struct FilePort *file_port(NcKernel *k, const uint32_t *a)
+static const NcFilePort *file_port(NcKernel *k, const uint32_t *a)
 {
     const NcFile *nf = a[2] || !a[3] ? NULL : file_of(k, a[0]);
-    const struct FilePort *fp = nf ? &g_file_port[nf - g_files] : NULL;
+    const NcFilePort *fp = nf ? &g_file_port[nf - g_files] : NULL;
     return fp && fp->port && nf->async ? fp : NULL;
 }
 
@@ -1075,7 +1089,7 @@ static void complete(NcKernel *k, const uint32_t *a)
         const NcApc apc = {.normal = a[2], .ctx = a[3], .a1 = a[4], .a2 = 0};
         nc_apc_queue(k, k->current, &apc);
     }
-    const struct FilePort *fp = file_port(k, a);
+    const NcFilePort *fp = file_port(k, a);
     if (fp && a[4]) {
         nc_ke_port_queue(k, fp->port, fp->key, a[3], nc_vm_rd32(k->vm, a[4]), nc_vm_rd32(k->vm, a[4] + 4));
     }
@@ -1594,7 +1608,7 @@ static bool disc_read_later(NcKernel *k, const NcFile *nf, const uint32_t *a, co
                  .thread = k->current, .thread_id = k->current ? k->current->id : 0, .sync = sync,
                  .write = write, .slot = (unsigned)(nf - g_files)};
     snprintf(j.path, sizeof(j.path), "%s", nf->path);
-    const struct FilePort *fp = file_port(k, a);
+    const NcFilePort *fp = file_port(k, a);
     if (fp) {
         j.port = fp->port;
         j.port_key = fp->key;
@@ -1974,8 +1988,6 @@ static const char *last_name(const char *rel)
     return s ? s + 1 : rel;
 }
 
-/* Opens (and creates) a file for NtCreateFile/NtOpenFile. Returns the status;
- * *info receives the IoStatusBlock information. */
 /* An open whose FILE_DIRECTORY_FILE / FILE_NON_DIRECTORY_FILE doesn't fit
  * what the path is: logged (the first 20), as the title may retry it. */
 static uint32_t dir_mismatch(const char *path, uint32_t options, uint32_t st)
@@ -1987,6 +1999,37 @@ static uint32_t dir_mismatch(const char *path, uint32_t options, uint32_t st)
     return st;
 }
 
+/* Whether a name is a drive's by itself, with no "\" after it
+ * ("\Device\Harddisk0\Partition5", or "\??\Z:" linked to that): the volume,
+ * not the folder at its root. FATX and the disc's file system, asked for a
+ * folder there (FILE_DIRECTORY_FILE), answer STATUS_NOT_A_DIRECTORY (read in
+ * the 4627 kernel; xemu runs it so). A link to a folder ("\??\T:"), or to a
+ * drive with its "\", is that folder's. XGetDiskSectorSize("Z:") fails for
+ * it, and MechAssault 2 then reads its files 16 KB at a time from places of
+ * 16 KB, where a file's end always falls; told 512 bytes it began anywhere,
+ * and the read over the end of the fifth mission's file came short: the
+ * game's bad disc screen (#363). */
+static bool names_volume(const char *name)
+{
+    if (prefix_ci(name, "\\??\\")) {
+        const int l = strpbrk(name + 4, "\\/") ? -1 : link_find(name);
+        if (l < 0) {
+            return false;
+        }
+        name = g_links[l].target;
+    }
+    const size_t n = strlen(name);
+    char path[512];
+    const char *rel;
+    if (!n || name[n - 1] == '\\' || name[n - 1] == '/' || !canon(name, path, sizeof(path))) {
+        return false;
+    }
+    const int dev = device_of(path, &rel);
+    return (dev == -1 || dev > 0) && !*rel;
+}
+
+/* Opens (and creates) a file for NtCreateFile/NtOpenFile. Returns the status;
+ * *info receives the IoStatusBlock information. */
 static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t attrs, uint32_t disposition,
                         uint32_t options, uint32_t *handle, uint32_t *info)
 {
@@ -2005,6 +2048,9 @@ static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t a
     const int dev = device_of(path, &rel);
     *info = 5; /* FILE_DOES_NOT_EXIST */
     NcFile *nf = NULL;
+    if ((options & FILE_DIRECTORY_FILE) && names_volume(name)) {
+        return dir_mismatch(path, options, STATUS_NOT_A_DIRECTORY);
+    }
 
     if (dev == -2) {
         /* No such object. As the object manager's lookup has it, a name
@@ -3269,7 +3315,12 @@ static uint64_t NtSetInformationFile(NcKernel *k, NcFrame *f, const uint32_t *a)
         if (!port || type != NC_OB_IOCOMPLETION) {
             st = NC_STATUS_INVALID_HANDLE;
         } else {
-            g_file_port[nf - g_files] = (struct FilePort){port, nc_rd32(in + 4)};
+            NcFilePort *fp = &g_file_port[nf - g_files];
+            nc_ob_reference(k, port);   /* the file's, until it closes */
+            if (fp->port) {
+                nc_ob_dereference(k, fp->port);
+            }
+            *fp = (NcFilePort){port, nc_rd32(in + 4)};
         }
         break;
     }
@@ -3849,6 +3900,43 @@ static void list_dir(NcKernel *k, const NcFile *nf, DirList *l)
     }
 }
 
+static int by_write_time(const void *a, const void *b)
+{
+    const DirEntry *x = *(DirEntry *const *)a, *y = *(DirEntry *const *)b;
+    return x->times[2] != y->times[2] ? (x->times[2] > y->times[2]) - (x->times[2] < y->times[2]) : (x > y) - (x < y);
+}
+
+/* A title's saves (the folder with its ID as its name), no two written in the
+ * same second: a console takes longer than that to make one, but copied here
+ * together they were. Tony Hawk's Underground sorts them by that date, equal
+ * ones changing places for ever, and never left its loading screen (#646). A
+ * later one is given FATX's step, two seconds, after the one before. */
+static void saves_apart(const char *path, DirList *l)
+{
+    const char *id = strrchr(path, '\\');
+    if (!id || strlen(id) != 9 || strspn(id + 1, "0123456789abcdefABCDEF") != 8) {
+        return;
+    }
+    DirEntry **d = malloc((l->n + 1) * sizeof(*d));
+    unsigned n = 0;
+    for (unsigned i = 0; d && i < l->n; i++) {
+        if (l->e[i].dir) {
+            d[n++] = &l->e[i];
+        }
+    }
+    if (n > 1) {
+        qsort(d, n, sizeof(*d), by_write_time);
+    }
+    const uint64_t sec = 10000000;
+    for (unsigned i = 1; i < n; i++) {
+        const uint64_t last = d[i - 1]->times[2] / sec;
+        if (d[i]->times[2] / sec <= last) {
+            d[i]->times[2] = d[i]->times[3] = (last + 2) * sec;
+        }
+    }
+    free(d);
+}
+
 /* NtQueryDirectoryFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, FileInformation,
  *   Length, FileInformationClass, FileMask, RestartScan): one entry per call.
  * FILE_DIRECTORY_INFORMATION: NextEntryOffset, FileIndex, four times, EndOfFile, AllocationSize,
@@ -3884,6 +3972,7 @@ static uint64_t NtQueryDirectoryFile(NcKernel *k, NcFrame *f, const uint32_t *a)
         snprintf(nf->mask, sizeof(nf->mask), "%s", mask);
         DirList l = {NULL, 0, 0, nf->mask};
         list_dir(k, nf, &l);
+        saves_apart(nf->path, &l);
         free(nf->listing);
         nf->listing = l.e ? l.e : malloc(sizeof(DirEntry));
         nf->nlisting = nf->listing ? l.n : 0;
@@ -4197,6 +4286,11 @@ static uint64_t IoCreateSymbolicLink(NcKernel *k, NcFrame *f, const uint32_t *a)
     ansi(k, a[1], target, sizeof(target));
     if (!canon(target, canon_target, sizeof(canon_target))) {
         return STATUS_OBJECT_PATH_NOT_FOUND;
+    }
+    /* (its "\" at the end kept: a drive's root folder, not the volume) */
+    const size_t n = strlen(target), c = strlen(canon_target);
+    if (n && target[n - 1] == '\\' && c > 1 && c + 1 < sizeof(canon_target)) {
+        memcpy(canon_target + c, "\\", 2);
     }
     const int had = link_find(name);
     if (had >= 0 && !g_link_ours[had]) {

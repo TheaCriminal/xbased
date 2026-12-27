@@ -64,8 +64,9 @@ typedef struct HleFfPsKey {
 typedef struct HleFfPush {
     float mvp[16];                    /* 0-5 the fog left (vsh.c tail), 6 a wide line's
                                          half width (vk/draw.c line_quads), 7
-                                         HLE_ZCLIP_INV_GLSL's, 8 and 9 HLE_ZRANGE_GLSL's;
-                                         once a matrix */
+                                         HLE_ZCLIP_INV_GLSL's, 8 and 9 HLE_ZRANGE_GLSL's
+                                         (under W-buffering HLE_WBUF_*_GLSL's); once a
+                                         matrix */
     float vp[2];                      /* D3D screen pixels -> NDC: 2 aa / target w,
                                          -2 aa / target h, then + (-1, 1) (aa: the
                                          NV2A's antialiasing scale, else 1) */
@@ -331,13 +332,38 @@ extern bool g_hle_glsl_zinv;
     "  precise float o = s3 + (r + ((e.x + e.y) + (e.z + e.w)));\n" \
     "  return isnan(o) ? dot(a, b) : o;\n" \
     "}\n"
-/* first in main (derivatives before any discard), stored last */
+/* first in main (derivatives before any discard), stored last. The depth is
+ * cut to the steps the console's buffer holds where the host's image has finer
+ * ones (pc.mvp[2].y, HLE_WCUT_*: a 24-bit one on a device without D24S8, and
+ * the float formats, 12 and 16 bits of mantissa), as HLE_PSH_ZCUT does over a
+ * Z-buffer: what a second program puts within a step of the first's depth is
+ * at that depth. */
+#define HLE_WCUT_NONE 0.0f
+#define HLE_WCUT_INT  1.0f
+#define HLE_WCUT_F16  2.0f
+#define HLE_WCUT_F24  3.0f
 #define HLE_WBUF_CALC_GLSL \
     "  float wRaw = vW + uintBitsToFloat(pc.psc[18]) + uintBitsToFloat(pc.psc[19]) *\n" \
     "      max(abs(dFdx(vW)), abs(dFdy(vW)));\n" \
+    "  if (pc.mvp[2].y == 1.0) wRaw = floor(wRaw);\n" \
+    "  else if (pc.mvp[2].y != 0.0) wRaw = uintBitsToFloat(floatBitsToUint(wRaw) &\n" \
+    "      (pc.mvp[2].y == 2.0 ? 0xFFFFF800u : 0xFFFFFF80u));\n" \
     HLE_ZNORM_GLSL("wRaw", "wN") \
     "  float wDepth = clamp(wN, 0.0, 1.0);\n"
-#define HLE_WBUF_STORE_GLSL "  gl_FragDepth = wDepth;\n"
+/* The NV2A cuts no triangle at the near plane: its rasterizer leaves out the
+ * samples nearer than CLIP_MIN one by one, which under W-buffering is a
+ * distance (pc.mvp[2].x; 0: none are, as with its depth clamp on). D3D sets it
+ * to the projection's near plane, and a title may set its own: The Matrix:
+ * Path of Neo looks into its mirror from behind the wall it hangs on, 270
+ * units from the eye being where its world begins, and the wall covered the
+ * reflection (#924).
+ * Nor may the host cut them there: a triangle so cut has other corners, and a
+ * Radeon 890M other depths all over it, than in a pass that doesn't cut it.
+ * Halo 2 draws its ground with the clamp off and the soldiers' shadows on it,
+ * EQUAL, with the clamp on: they flickered (#319). */
+#define HLE_WBUF_STORE_GLSL \
+    "  if (vW < pc.mvp[2].x) discard;\n" \
+    "  gl_FragDepth = wDepth;\n"
 
 /* EQUAL depth passes that do not write (vk/draw.c eq_band) test LESSEQUAL
  * toward the eye, which passes everything in front of the stored depth too:
@@ -358,6 +384,14 @@ extern bool g_hle_glsl_zinv;
     (((fb) & HLE_FB_ZEQ16) ? \
      "  if (gl_FragCoord.z < subpassLoad(uZ).r - 2.0 / 65535.0) discard;\n" : \
      "  if (gl_FragCoord.z < subpassLoad(uZ).r - 4.0 / 16777215.0) discard;\n")
+/* over a W-buffer, whose depth is the pixel stage's own: wRaw is the distance
+ * less what the test allows toward the eye (vk/draw.c, with the 2^-20 of it
+ * that is in pc.zscale); as much to the other side, and the stored one's step
+ * (HLE_ZEQ_STEP_GLSL) */
+#define HLE_ZEQ_WTEST_GLSL \
+    HLE_ZNORM_GLSL("((2.0 * vW - wRaw) * (1.0 + 1.0 / 524288.0))", "wBack") \
+    "  if (wBack < subpassLoad(uZ).r - %s) discard;\n"
+#define HLE_ZEQ_STEP_GLSL(fb) ((fb) & HLE_FB_ZEQ16 ? "1.0 / 65535.0" : "1.0 / 16777215.0")
 
 /* NV2A's projective texture division: coordinates times 1/q, with 1/0 the
  * largest float and 0 times it 0, so q = 0 projects (0, 0, 0) to 0, never
@@ -384,9 +418,23 @@ extern bool g_hle_glsl_zinv;
  * it (other vertices) tilted against each other by up to 1/16 of the depth
  * slope per pixel, at a grazing angle more than the decal stands off, and it
  * flickered out as the camera moved (Burnout 3's road stains and manhole
- * covers, Dead or Alive 2's eaves shadows). */
-#define HLE_SUBPIXEL_GLSL(v) \
-    "  " v " = " v " - 0.03125;\n"
+ * covers, Dead or Alive 2's eaves shadows).
+ *
+ * A vertex drawn on the screen itself (its w, w, is 1) on the edge between
+ * two pixels, a whole number, stays there: the truncation leaves it, and a
+ * title's own program that covers the frame from 0 to 640 has each pixel's
+ * centre on a texel's. Moved like the rest, a pass that reads the frame
+ * texel by texel took a thirty-second of the next pixel's texel with its
+ * own (at 6x a fifth). Urban Chaos: Riot Response looks its fog up by the
+ * bytes of the depth buffer's words, and where one goes from 255 to 0 that
+ * bit was another depth's fog, a light line a pixel wide across its walls
+ * and ceilings (#865). (hle_scr_place: the same on the CPU) */
+#define HLE_SUBPIXEL_GLSL(v, w) \
+    "  " v " -= (" w " == 1.0 ? vec2(notEqual(fract(" v "), vec2(0.0))) : vec2(1.0)) * 0.03125;\n"
+static inline float hle_scr_place(float v, float w)
+{
+    return w == 1.0f && v == __builtin_floorf(v) ? v : v - 0.03125f;
+}
 
 /* Screen positions v (D3D screen pixels, after HLE_SUBPIXEL_GLSL) at a
  * resolution scale s > 1 (HleFfPush.flags bits 16-23; bit 12: the NV2A's
@@ -480,18 +528,21 @@ extern bool g_hle_glsl_zinv;
  * smooth. A texture stretched over more pixels than texels keeps its smooth
  * reading, half a console pixel inside the quad (or half a texel, where that
  * is less), so that the outer pixels take none of the texel past its edge
- * either. One drawn smaller than it is both ways (over 1.25 texels a console
- * pixel across and down: a font made at a higher resolution than the
- * screen's) is read at the image's pixels: at the console pixels' centres it
- * came out as the console shows it at 1x, its thin strokes run together (the
- * Chinese letters of a translated Terminator 3 at 4x, #835). A target at
- * the scale keeps its own detail; read by its nearest texel, a texel a
- * pixel: the texel the console takes at each of its pixels' centres, and in
- * it the image pixel's own place. The console's rounding makes such a copy
- * exact; at the image's pixels the same coordinates fell on the texel before
- * or after. Silent Hill 2 pauses by drawing the last frame over the next,
- * 640 x 480 pixels of 641 x 481 texels: its picture closed in on itself a
- * pixel a frame, in thirds at 3x (#167).
+ * either, with HLE_TEX_SMOOTH2D or without it: a quad moved out to whole
+ * console pixels has image pixels past the console's own edge, and each tile
+ * of Capcom Fighting Evolution's fighters had a line of the next one there
+ * with a shader preset on (#928). One drawn smaller than it is both ways
+ * (over 1.25 texels a console pixel across and down: a font made at a higher
+ * resolution than the screen's) is read at the image's pixels: at the console
+ * pixels' centres it came out as the console shows it at 1x, its thin strokes
+ * run together (the Chinese letters of a translated Terminator 3 at 4x,
+ * #835). A target at the scale keeps its own detail; read by its nearest
+ * texel, a texel a pixel: the texel the console takes at each of its pixels'
+ * centres, and in it the image pixel's own place. The console's rounding
+ * makes such a copy exact; at the image's pixels the same coordinates fell on
+ * the texel before or after. Silent Hill 2 pauses by drawing the last frame
+ * over the next, 640 x 480 pixels of 641 x 481 texels: its picture closed in
+ * on itself a pixel a frame, in thirds at 3x (#167).
  *
  * All before any discard (their derivatives), their branches on the draw's
  * words alone (uniform control flow). */
@@ -511,7 +562,12 @@ extern bool g_hle_glsl_zinv;
  * quad's left edge read its neighbour in the texture, lines through them
  * (#784). The way is each stage's coordinates' own (ndir), found before any
  * stage can discard; the shaders' sampler index is the 12 bits under the
- * flag, HLE_TEX_CONV and HLE_TEX_SMOOTH2D. */
+ * flag, HLE_TEX_CONV and HLE_TEX_SMOOTH2D.
+ * A coordinate that stays the same shrinks nowhere: what it seems to move is
+ * the rounding of some GPUs' interpolation, under 1/131072 of it, either way.
+ * Superman Returns takes each wall's colour from a 256 x 16 table, on a
+ * texel's edge all over the wall: close to half its pixels had the texel
+ * before's on an RTX 4080 (1.3.10 to 1.4.8). */
 #define HLE_TEX_NEAREST 0x80000000u
 /* The convolution filters (pb/kelvin.c tss: MIN 7, D3D's QUINCUNX and
  * GAUSSIANCUBIC, the swap that filters an antialiased surface into the
@@ -579,18 +635,24 @@ extern bool g_hle_glsl_zinv;
  * together of pieces is point sampled, its texels whole up to their sides.
  * Up to 1.4.7 those faded too, lines between Metal Slug 3's tiles and across
  * Crazy Taxi 3's panels.
+ * Nor does a place out there keep a pixel the places inside leave out (their
+ * alpha test): nothing of it shows, and it wrote its depth. Dynasty Warriors
+ * 3 draws the frame of its battle menu in front of the menu's panels, and
+ * they had a dark line down them along the frame's clear side (#384).
  *
  * Smoothing the finished picture instead (1.2.32 to 1.4.4: the steps at the
  * 2D console pixels' edges found and spread in seven passes) cost Area 51 at
  * 6x 1.2 ms a frame on an RTX 4080, a fifth of its GPU time, and softened 3D
  * pixels it took for 2D ones. */
 #define HLE_TEX_SMOOTH2D 0x10000000u
+#define HLE_NEAREST_WAY_GLSL \
+    "  vec2 q = nvproj(t).xy, g = dFdx(q) + dFdy(q);\n" \
+    "  return mix(vec2(1.0), vec2(-1.0), lessThan(g, abs(q) * (-1.0 / 131072.0)));\n"
 #define HLE_NEAREST_DIR_GLSL \
     "vec2 gNd[4] = vec2[4](vec2(1.0), vec2(1.0), vec2(1.0), vec2(1.0));\n" \
     "vec2 ndir(uint s, vec4 t) {\n" \
     "  if ((pc.tex[s] & 0x80000000u) == 0u) return vec2(1.0);\n" \
-    "  vec2 q = nvproj(t).xy, g = dFdx(q) + dFdy(q);\n" \
-    "  return vec2(g.x < 0.0 ? -1.0 : 1.0, g.y < 0.0 ? -1.0 : 1.0);\n" \
+    HLE_NEAREST_WAY_GLSL \
     "}\n"
 #define HLE_NEAREST_GLSL(ti) \
     "  if ((pc.tex[s] & 0x80000000u) != 0u)\n" \
@@ -664,13 +726,13 @@ extern bool g_hle_glsl_zinv;
     "  bvec2 c = greaterThanEqual(e, vec2(n > 1.5625 ? 1.0e30 : near && (pc.tex[s] & 0x10000000u) != 0u ? 1.0e-30 : 0.5625));\n" \
     "  gG" ix " = c.x || c.y; gF = gF && !(near && gG" ix ");\n" \
     "  gL" ix " = 0.5 * log2(max(max(e.x, e.y), 1.0e-20) / (r * r));\n" \
+    "  vec2 h = 0.5 * r * inversesqrt(max(e, vec2(1.0))), m = clamp(vec2(0.0), gC + h, gD - h);\n" \
     "  if ((pc.tex[s] & 0x10000000u) == 0u) {\n" \
     "    vec2 f = gl_FragCoord.xy;\n" \
     "    gL" ix " += log2(r);\n" \
-    "    gP" ix " = mix(vec2(0.0), (floor(f / r) + 0.5) * r - f, c).xyxy;\n" \
+    "    gP" ix " = mix(m, (floor(f / r) + 0.5) * r - f, c).xyxy;\n" \
     "    return;\n" \
     "  }\n" \
-    "  vec2 h = 0.5 * r * inversesqrt(max(e, vec2(1.0))), m = clamp(vec2(0.0), gC + h, gD - h);\n" \
     "  gP" ix " = vec4(mix(m, gA, c), mix(m, gB, c));\n" \
     "  gW = mix(gW, gV, c); gOn = bvec2(gOn.x || c.x, gOn.y || c.y);\n" \
     "}\n" \
@@ -694,7 +756,7 @@ extern bool g_hle_glsl_zinv;
     "    if (x.y) c1 = e;\n" \
     "    if (x.z) c2 = e;\n" \
     "    if (x.w) c3 = e;\n" \
-    "    x.x = x.x && x.y && x.z && x.w;\n" \
+    "    x.x = x.x && (x.y || gO.x) && (x.z || gO.y) && (x.w || gO.x || gO.y);\n" \
     "    if (o.x || o.y) {\n" \
     "      vec3 u = vec3(set2d(c1, e, n), set2d(c2, e, n), set2d(c3, e, n));\n" \
     "      if (o.y) { vec2 t = w.zw * u.yz; w.xy += t; w.zw -= t; }\n" \

@@ -2751,7 +2751,7 @@ static void art_words(const LibGame *g, ArtWords *w)
  * disc's or the full one, this a hair first: Otogi, "Otogi: Myth of Demons"
  * out of Japan) or its file's name, the file name's a hair over a tie (a
  * title two editions share: Dead or Alive Ultimate's two discs, the second's
- * name in its file's, #318), the disc's region first (1 North America, 2
+ * name in its file's, #318), the disc's regions first (1 North America, 2
  * Japan, 4 the rest), no demos; under 0: not it. */
 /* a pre-release's picture: an alpha, a beta, a prototype, a demo, a kiosk
  * disc (in its name's groups: "(Beta)", "( Beta 2004 06 28)") */
@@ -2762,22 +2762,35 @@ static bool prerelease(const char *nm)
                  strstr(g, "Kiosk") || strstr(g, "Sample"));
 }
 
+/* A picture of the disc's regions first, the more of them it is for the
+ * better: a disc that runs on every console is most often the American one or
+ * the one sold in America and Europe, and any picture for one of its regions
+ * did, the first by its name, so Fable, Call of Duty 3 and X-Men Legends came
+ * in the European box (#921). Between two as good, the American. */
+static float region_bonus(uint32_t regions, const char *grp)
+{
+    const uint32_t pic = strstr(grp, "World") ? 7u
+                                              : (strstr(grp, "USA") ? 1u : 0) | (strstr(grp, "Japan") ? 2u : 0) |
+                                                    (strstr(grp, "Europe") ? 4u : 0);
+    const int both = __builtin_popcount(pic & regions);
+    if (!both) {
+        return 0;
+    }
+    return 0.04f + 0.01f * (float)both - 0.005f * (float)__builtin_popcount(pic & ~regions) +
+           (pic & regions & 1u ? 0.001f : 0);
+}
+
 static float bonus(const XdGame *g, const char *raw, const char *nm, float s)
 {
     if (prerelease(nm)) {
         s -= 0.3f;
     }
-    if (((g->regions & 4) && strstr(nm, "(Europe")) || ((g->regions & 1) && strstr(nm, "(USA")) ||
-        ((g->regions & 2) && strstr(nm, "(Japan"))) {
-        s += 0.05f;
-    }
-    /* the file's own region group, as a set's names have it: a disc for
-     * every region (Halo 2's "(USA, Europe)") had every region's bonus, the
-     * Japanese cover first by its name */
     const char *o = strchr(nm, '('), *c = o ? strchr(o, ')') : NULL;
     if (c && c - o < 64) {
         char grp[72];
         snprintf(grp, sizeof(grp), "%.*s", (int)(c - o + 1), o);
+        s += region_bonus(g->regions, grp);
+        /* the file's own region group, as a set's names have it */
         if (strstr(raw, grp)) {
             s += 0.04f;
         }

@@ -373,7 +373,11 @@ static void g_x87(Code &c)
     case 14: emit(c, ZYDIS_MNEMONIC_FSQRT, {}); break;
     default:
         if (g_depth > 1) {
-            emit(c, ZYDIS_MNEMONIC_FSTP, {st(si)});
+            if (rn(4)) {
+                emit(c, ZYDIS_MNEMONIC_FSTP, {st(si)});
+            } else {
+                emit(c, ZYDIS_MNEMONIC_FFREEP, {st(0)});
+            }
             g_depth--;
         }
         break;
@@ -868,6 +872,19 @@ static void snap(std::vector<uint8_t> &v)
     memcpy(v.data() + AREA, HOST(STACK), AREA);
 }
 
+/* Two floats, or two doubles' high words, that differ only in which operand's
+ * NaN an operation gave. x86 takes the first operand's in SSE, ARM without
+ * FEAT_AFP a signalling one before a quiet one. The x87 takes the positive one
+ * of two with the same significand, ARM the first operand's. Left as they are
+ * (cpu/a64/translate_fp.cpp): no game reads them */
+static bool nan_apart(uint32_t a, uint32_t b)
+{
+    if ((a & 0x7FFFFFFFu) <= 0x7F800000u || (b & 0x7FFFFFFFu) <= 0x7F800000u) {
+        return false;
+    }
+    return g_sse_case ? !g_afp : a << 1 == b << 1;
+}
+
 static int compare(const NcFrame *a, const NcFrame *b, uint32_t flag_mask, std::string &why)
 {
     enum { MX_FLAGS = 0x3D }; /* IE ZE OE UE PE (DE: no counterpart on ARM, cpu/a64/jit.h) */
@@ -909,6 +926,10 @@ static int compare(const NcFrame *a, const NcFrame *b, uint32_t flag_mask, std::
             (a->st[i].m & ~nan_low) == (b->st[i].m & ~nan_low)) {
             continue;
         }
+        if (nan_apart((uint32_t)(a->st[i].m >> 32), (uint32_t)(b->st[i].m >> 32)) &&
+            (uint32_t)a->st[i].m == (uint32_t)b->st[i].m) {
+            continue;
+        }
         if ((b->ftw >> i & 1) && a->st[i].m != b->st[i].m) {
             snprintf(line, sizeof(line), "  st phys %d: jit %016llx (%g) interp %016llx (%g)", i,
                      (unsigned long long)a->st[i].m, a->st[i].f, (unsigned long long)b->st[i].m, b->st[i].f);
@@ -926,16 +947,9 @@ static int compare(const NcFrame *a, const NcFrame *b, uint32_t flag_mask, std::
     for (int i = 0; i < 8; i++) {
         uint32_t ja[4];
         memcpy(ja, a->xmm[i], 16);
-        if (g_sse_case && !g_afp) {
-            /* Without FEAT_AFP a signalling NaN goes before a quiet one (ARM's
-             * order), x86 takes the first operand's: left as it is
-             * (cpu/a64/translate_fp.cpp), the edge values' signalling NaNs
-             * quieted where the interpreter has another NaN */
-            for (int j = 0; j < 4; j++) {
-                const uint32_t jv = ja[j], iv = b->xmm[i][j];
-                if ((jv == 0x7FE00001u || jv == 0xFFE00000u) && (iv & 0x7FFFFFFFu) > 0x7F800000u) {
-                    ja[j] = iv;
-                }
+        for (int j = 0; j < 4; j++) {
+            if (nan_apart(ja[j], b->xmm[i][j])) {
+                ja[j] = b->xmm[i][j];
             }
         }
         if (memcmp(ja, b->xmm[i], 16)) {
@@ -946,6 +960,13 @@ static int compare(const NcFrame *a, const NcFrame *b, uint32_t flag_mask, std::
     }
     for (size_t k = 0; k < g_mem_a.size(); k++) {
         if (g_mem_a[k] != g_mem_b[k]) {
+            uint32_t wa, wb;
+            memcpy(&wa, &g_mem_a[k & ~(size_t)3], 4);
+            memcpy(&wb, &g_mem_b[k & ~(size_t)3], 4);
+            if (nan_apart(wa, wb)) {
+                k |= 3;
+                continue;
+            }
             snprintf(line, sizeof(line), "  memory at %08x: jit %02x interp %02x", k < AREA ? DATA + (uint32_t)k : STACK + (uint32_t)(k - AREA),
                      g_mem_a[k], g_mem_b[k]);
             note(line);

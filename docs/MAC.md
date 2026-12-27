@@ -27,6 +27,14 @@ xbased keeps its settings, saves, states and log in
 `~/Library/Application Support/xbased`. To open that folder in Finder, choose
 **Go > Go to Folder** and paste the path.
 
+## Original Xbox controllers
+
+The Duke and the Controller S work with an adapter from their plug to USB, with
+rumble and with the pressure of their buttons. macOS has no driver for them, so
+xbased reads them itself. Plug yours in and it's in the settings' Controls page
+like any other. Black and White are the right and left shoulder buttons there,
+and if an old stick drifts you can give it a larger dead zone.
+
 ## Games on your network
 
 To play the games in a folder shared by another computer, choose **Network

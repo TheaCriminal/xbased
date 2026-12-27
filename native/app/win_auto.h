@@ -31,6 +31,12 @@ void nc_auto_set_dash(void (*dash)(void));
 /* The virtual wheel's action ("axis 0 -20000", "button 3 1", "hat 1",
  * "off"), the game's and the menu's (VWHEEL) */
 void nc_auto_vwheel(const char *a);
+/* ... and a virtual joystick's that has no gamepad mapping, the second of a
+ * kind with 1 ("0 button 3 1", "1 axis 0 -32768", "0 hat 1", "0 off"): VJOY
+ * (dev control) */
+#ifdef XBASED_DEVCTL
+void nc_auto_vjoy(const char *a);
+#endif
 /* (win_main.c) an arcade cabinet's Test (true) or Service button pressed */
 void nc_win_cabinet_press(bool test);
 /* (win_main.c) player 1's card put in its reader or taken out */

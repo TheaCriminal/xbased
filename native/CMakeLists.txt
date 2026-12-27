@@ -105,6 +105,9 @@ elseif(WIN32)
 else()
   message(FATAL_ERROR "xbased builds for Windows x64 or ARM64, Linux x86-64 or aarch64, Android and macOS on Apple silicon")
 endif()
+# The file names an assert carries, without the folder of the machine it was built on
+get_filename_component(nc_deps_abs "${NC_DEPS}" ABSOLUTE)
+add_compile_options("-fmacro-prefix-map=${nc_deps_abs}/=" "-fmacro-prefix-map=${NC_REPO}/=")
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/hle.cmake")
 
 # libslirp (NC_DEPS/libslirp, 4.7.0, unmodified): the NAT backend's TCP/IP

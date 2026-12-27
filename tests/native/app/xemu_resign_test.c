@@ -94,6 +94,14 @@ static void save(const char *path, const uint8_t *d, size_t n)
     fclose(f);
 }
 
+/* a date long gone (13 November 2004), and a path's */
+#define DATE ((time_t)1100304000)
+static time_t date_at(const char *path)
+{
+    SDL_PathInfo pi;
+    return SDL_GetPathInfo(path, &pi) ? date_of(&pi) : 0;
+}
+
 static uint8_t *read_all(const char *path, size_t *n)
 {
     return SDL_LoadFile(path, n);
@@ -618,6 +626,8 @@ int main(void)
                            "flashrom_path = 'resign_test/bios.bin'\n";
         save("resign_test/xemu.toml", (const uint8_t *)toml, strlen(toml));
         SDL_CreateDirectory("resign_test/hdd");
+        set_date("resign_test/saves/UDATA/4d530004/000000000001/save", DATE);
+        set_date("resign_test/saves/UDATA/4d530004/000000000001", DATE + 60);
         xi_start_folder("resign_test/saves/UDATA", "resign_test/xemu.toml", "resign_test/hdd");
         XiReport rep = {0};
         for (int i = 0; i < 1000 && !xi_take_report(&rep); i++) {
@@ -634,6 +644,9 @@ int main(void)
         size_t n2 = 0;
         void *copied = SDL_LoadFile("resign_test/hdd/Partition1/UDATA/4d530004/000000000001/save", &n2);
         CHECK(copied && n2 == 4, "the save copied");
+        CHECK(date_at("resign_test/hdd/Partition1/UDATA/4d530004/000000000001/save") == DATE &&
+                  date_at("resign_test/hdd/Partition1/UDATA/4d530004/000000000001") == DATE + 60,
+              "the save's date and its folder's");
         SDL_free(copied);
         CHECK(g_noted.n == 1 && g_noted.title == 0x4d530004 && !g_noted.title_key && g_noted.console &&
                   !memcmp(g_noted.hd, hd, 16) && !strcmp(g_noted.hdd, "resign_test/hdd"),
@@ -746,6 +759,8 @@ int main(void)
         SDL_CreateDirectory("resign_test/unit2/hdd");
         snprintf(p, sizeof(p), "resign_test/unit/mu/%s", f);
         save(p, (const uint8_t *)"a save", 6);
+        set_date(p, DATE);
+        set_date("resign_test/unit/mu/UDATA/4d530053/=20", DATE + 60);
         xi_start_mu_export("resign_test/unit/u.img", NULL, "resign_test/unit/hdd");
         for (int i = 0; i < 1000 && !xi_take_report(&rep); i++) {
             SDL_Delay(10);
@@ -768,7 +783,48 @@ int main(void)
         snprintf(p, sizeof(p), "resign_test/unit2/mu/%s", f);
         char *back = SDL_LoadFile(p, &n);
         CHECK(rep.ok && back && n == 6 && !memcmp(back, "a save", 6), "and brought in: %s", rep.error);
+        CHECK(date_at(p) == DATE && date_at("resign_test/unit2/mu/UDATA/4d530053/=20") == DATE + 60,
+              "with its date and its folder's");
         SDL_free(back);
+    }
+    /* downloads copied in by hand (#633): signed with their folder's title,
+     * whatever the one their header names, and marked as installed; one
+     * title's, then every title's */
+    {
+        static const char *const k_dirs[3] = {"5345000f/$c/5345000F00000001", "5345000F/$C/5345000F00000002",
+                                              "4d530064/$u/4D53006400000001"};
+        static const uint32_t k_named[3] = {0x5345000f, 0x12345678, 0x4d530064}, k_of[3] = {0x5345000f, 0x5345000f, 0x4d530064};
+        const uint8_t hd[16] = {'0', '0', '0', '0', '0', '0', '0', '0', '0', '1', 0x00, 0x50, 0xF2, 0x00, 0x00, 0x01};
+        uint8_t d[200];
+        char p[300];
+        for (int pass = 0; pass < 2; pass++) {
+            for (int i = 0; i < 3; i++) {
+                memset(d, 0x5a, sizeof(d));
+                memcpy(d + 0x14, "XCSF", 4);
+                wr32(d + 0x18, 0x90);
+                wr32(d + 0x20, i);                      /* (the first as it is on a disc) */
+                wr32(d + 0x24, k_named[i]);
+                snprintf(p, sizeof(p), "resign_test/dl/Partition1/TDATA/%s", k_dirs[i]);
+                SDL_CreateDirectory(p);
+                snprintf(p, sizeof(p), "resign_test/dl/Partition1/TDATA/%s/ContentMeta.xbx", k_dirs[i]);
+                save(p, d, sizeof(d));
+            }
+            CHECK(xi_resign_downloads("resign_test/dl", pass ? 0 : 0x5345000f) == (pass ? 3 : 2), "how many were signed (%d)",
+                  pass);
+            for (int i = 0; i < 3; i++) {
+                snprintf(p, sizeof(p), "resign_test/dl/Partition1/TDATA/%s/ContentMeta.xbx", k_dirs[i]);
+                size_t n = 0;
+                uint8_t *o = read_all(p, &n), id[4], ck[20], sig[20];
+                wr32(id, k_of[i]);
+                nc_hmac_sha1(hd, 16, id, 4, NULL, 0, ck);
+                nc_hmac_sha1(ck, 20, o + 0x14, 0x90 - 0x14, NULL, 0, sig);
+                CHECK(n == sizeof(d) && (memcmp(o, sig, 20) == 0) == (pass || i < 2), "download %d, pass %d", i, pass);
+                CHECK(o[0x20] == (pass || i < 2 ? i | 1 : i), "installed (%d, pass %d): %02x", i, pass, o[0x20]);
+                CHECK(o[0x21] == 0 && o[0x28] == 0x5a && o[0x90] == 0x5a && o[n - 1] == 0x5a, "the rest as it was");
+                SDL_free(o);
+            }
+            CHECK(xi_resign_downloads("resign_test/dl", pass ? 0 : 0x5345000f) == 0, "signed already (%d)", pass);
+        }
     }
     printf("%s\n", g_fail ? "xemu_resign_test: FAILED" : "xemu_resign_test: ok");
     return g_fail != 0;

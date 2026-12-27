@@ -69,9 +69,10 @@ bool xi_take_report(XiReport *out);
 
 /* Downloaded content and title updates copied in by hand for a title (any
  * ContentMeta.xbx under hdd's Partition1/TDATA/<title id>, its $c and $u
- * folders) signed for this console, as a game started from the dashboard
- * would find them: signed for another console (or by a tool with another
- * key), a game called them damaged. Returns how many were re-signed. */
+ * folders; title_id 0: for every title) signed for this console. Signed for
+ * another one (or by a tool with another key), a game calls them damaged and
+ * the console's dashboard shows them as not signed. Returns how many were
+ * re-signed. */
 int xi_resign_downloads(const char *hdd, uint32_t title_id);
 
 #endif

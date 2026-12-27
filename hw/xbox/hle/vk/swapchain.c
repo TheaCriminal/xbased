@@ -68,7 +68,7 @@
 #define PS_FRAMES 3             /* the presenter's submits in flight */
 #define PS_IMAGES 3u            /* the window's images, where one present follows each picture */
 enum { SET_WINDOW, SET_FXAA, SET_EASU, SET_OSD, SET_DOWN, PS_SETS };  /* a frame's descriptor sets */
-#define PS_RAMP 1024            /* a frame's share of the ramp buffer (768 used) */
+#define PS_RAMP 1024            /* a frame's share of the ramp buffer (816 used) */
 
 /* the window's pipelines, then those into images of ours (R8G8B8A8) */
 enum { P_BILINEAR, P_AREA, P_RCAS, P_CRT, P_OSD, P_KDOWN, P_KUP, P_FXAA, P_EASU, P_DOWN, P_SLIN, P_COUNT };
@@ -254,7 +254,7 @@ static const char k_fs_head[] =
     "#version 450\n"
     K_PC
     "layout(set = 0, binding = 0) uniform sampler2D u_tex;\n"
-    "layout(set = 0, binding = 1, std140) uniform G { uvec4 w[48]; vec4 k; vec4 crt; } g;\n"
+    "layout(set = 0, binding = 1, std140) uniform G { uvec4 w[48]; vec4 k; vec4 crt; vec4 glass; } g;\n"
     "layout(location = 0) in vec2 v_uv;\n"
     "layout(location = 0) out vec4 o;\n"
     "uint lut(uint i) {\n"
@@ -280,7 +280,7 @@ static const char k_fs_bilinear[] =
 static const char k_fs_area[] =
     "void main() {\n"
     "  vec2 size = vec2(textureSize(u_tex, 0));\n"
-    "  vec2 r = clamp(pc.extra.xy, vec2(1.0), vec2(6.0));\n"
+    "  vec2 r = clamp(pc.extra.xy, vec2(pc.extra.z), vec2(6.0));\n"
     "  vec2 lo = v_uv * size - 0.5 * r, hi = lo + r;\n"
     "  ivec2 i0 = ivec2(floor(lo)), i1 = ivec2(ceil(hi)) - 1, top = ivec2(size) - 1;\n"
     "  vec3 sum = vec3(0.0);\n"
@@ -342,11 +342,12 @@ static const char k_fs_slin[] =
 static const char k_fs_crt[] =
     "void main() {\n"
     "  float scan = g.crt.x, maskk = g.crt.y, curve = g.crt.z;\n"
-    "  vec2 uv = v_uv;\n"
-    "  vec2 cc = uv * 2.0 - 1.0;\n"
+    "  /* on the tube's glass, the part of the frame in sight (g.glass) */\n"
+    "  vec2 cc = (v_uv - g.glass.xy) / g.glass.zw * 2.0 - 1.0;\n"
     "  cc *= 1.0 + curve * dot(cc, cc) * vec2(1.0, 1.25);\n"
-    "  uv = cc * 0.5 + 0.5;\n"
-    "  if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) { o = vec4(0.0, 0.0, 0.0, 1.0); return; }\n"
+    "  vec2 tube = cc * 0.5 + 0.5;\n"
+    "  if (any(lessThan(tube, vec2(0.0))) || any(greaterThan(tube, vec2(1.0)))) { o = vec4(0.0, 0.0, 0.0, 1.0); return; }\n"
+    "  vec2 uv = g.glass.xy + tube * g.glass.zw;\n"
     "  float group = max(pc.extra.z, 1.0);\n"
     "  vec2 size = vec2(textureSize(u_tex, 0)) / vec2(1.0, max(pc.extra.y, 1.0) * group);\n"
     "  float y = uv.y * size.y - 0.5;\n"
@@ -385,7 +386,7 @@ static const char k_fs_crt[] =
     "  vec3 mask = vec3(m == 0 ? 1.0 : 1.0 - maskk, m == 1 ? 1.0 : 1.0 - maskk, m == 2 ? 1.0 : 1.0 - maskk);\n"
     "  col *= mask * (1.0 + maskk * 0.9);\n"
     "  /* the corners */\n"
-    "  float vig = mix(1.0, clamp(pow(16.0 * uv.x * uv.y * (1.0 - uv.x) * (1.0 - uv.y), 0.18), 0.0, 1.0), g.crt.w);\n"
+    "  float vig = mix(1.0, clamp(pow(16.0 * tube.x * tube.y * (1.0 - tube.x) * (1.0 - tube.y), 0.18), 0.0, 1.0), g.crt.w);\n"
     "  o = ramp(col * vig);\n"
     "}\n";
 /* The frame rate in a corner (hle_present_set_osd): seven-segment digits,
@@ -732,13 +733,7 @@ static VkShaderModule module(HleShaderStage stage, const char *head, const char 
         g_autofree char *src = g_strdup_printf("%s%s", head, body);
         spv = hle_glsl_compile(stage, src, &n);
     }
-    VkShaderModule m = VK_NULL_HANDLE;
-    VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                                    .codeSize = n * 4, .pCode = spv };
-    if (spv && T.vkCreateShaderModule(g_hvk.dev, &ci, NULL, &m) != VK_SUCCESS) {
-        m = VK_NULL_HANDLE;
-    }
-    return m;
+    return hle_vk_module(spv, n);
 }
 
 static VkPipeline pipeline(VkShaderModule fs, VkFormat fmt)
@@ -1171,7 +1166,7 @@ static void *pw_thread(void *arg)
         pthread_mutex_lock(&g_pw.mu);
         g_pw.busy = VK_NULL_HANDLE;
         const bool same = g_pw.sc == sc;
-        if (same && r != VK_TIMEOUT) {
+        if (same && r != VK_TIMEOUT && (vblank || id > g_pw.done)) {
             g_pw.done = id;             /* (an error: that one left out) */
             g_pw.on[id % PW_KEPT] = r == VK_SUCCESS ? now : 0;
         }
@@ -1207,6 +1202,12 @@ static void pw_ask(uint64_t id, bool vblank)
     }
     g_pw.id = id;
     g_pw.vblank = vblank;
+    /* By the refreshes, each told of takes one: behind by more than there can
+     * be ahead of the display (each has an image of the window's), it would
+     * be so for good. */
+    while (by_refresh() && g_pw.done + g_ps.nimg <= id) {
+        g_pw.on[++g_pw.done % PW_KEPT] = 0;
+    }
     pthread_cond_broadcast(&g_pw.cv);
     pthread_mutex_unlock(&g_pw.mu);
 }
@@ -1561,38 +1562,16 @@ static uint32_t g_look_serial;
 static float g_osd; /* the frame rate shown, 0 none */
 static bool g_osd_ff; /* fast forward's sign shown */
 
-static float g_clip_x = 1.0f, g_clip_y = 1.0f;
-static float g_grow_x = 1.0f, g_grow_y = 1.0f;
-static float g_shift_x, g_shift_y;  /* of the frame's half sizes, left and up (hle_present_set_shift) */
-static float g_frame_rect[4] = { -1.0f, -1.0f, 1.0f, 1.0f };
+static HleFit g_fit = HLE_FIT_WINDOW;   /* where the last refresh put the frame */
 
 void hle_present_frame_rect(float r[4])
 {
-    memcpy(r, g_frame_rect, sizeof(g_frame_rect));
+    memcpy(r, g_fit.frame, sizeof(g_fit.frame));
 }
 
-void hle_present_frame_clip(float *x, float *y)
+void hle_present_frame_sight(float r[4])
 {
-    *x = g_clip_x;
-    *y = g_clip_y;
-}
-
-void hle_present_set_growth(float kx, float ky)
-{
-    g_grow_x = kx > 0.0f ? kx : 1.0f;
-    g_grow_y = ky > 0.0f ? ky : 1.0f;
-}
-
-void hle_present_set_shift(float dx, float dy)
-{
-    g_shift_x = dx > -1.0f && dx < 1.0f ? dx : 0.0f;
-    g_shift_y = dy > -1.0f && dy < 1.0f ? dy : 0.0f;
-}
-
-void hle_present_set_clip(float cx, float cy)
-{
-    g_clip_x = cx < 0.0f ? 0.0f : cx > 1.0f ? 1.0f : cx;
-    g_clip_y = cy < 0.0f ? 0.0f : cy > 1.0f ? 1.0f : cy;
+    memcpy(r, g_fit.sight, sizeof(g_fit.sight));
 }
 
 void hle_present_set_osd(float fps)
@@ -2011,29 +1990,22 @@ void hle_present_shot_game(const char *path)
     g_ps.shot_want = true;
 }
 
-/* The part of the window's image a picture copies: all of it, or the
- * game's picture (the place hle_present_end's pass draws it, -sx..sx by
- * -sy..sy around the middle) without the black bars a 4:3 game has on a
- * 16:9 window (#468). The pixels whose centres the picture covers. */
-static VkRect2D shot_rect(float sx, float sy, uint32_t iw, uint32_t ih)
+/* The pixels of the window's image a rectangle of clip space covers */
+static VkRect2D fit_rect(const float r[4], uint32_t iw, uint32_t ih)
 {
-    VkRect2D r = { { 0, 0 }, { iw, ih } };
-    if (!g_ps.shot_game) {
-        return r;
-    }
-    const float cx = sx < 1.0f ? sx : 1.0f, cy = sy < 1.0f ? sy : 1.0f;
-    const int x0 = (int)ceilf((1.0f - cx) * 0.5f * (float)iw - 0.5f);
-    const int x1 = (int)ceilf((1.0f + cx) * 0.5f * (float)iw - 0.5f);
-    const int y0 = (int)ceilf((1.0f - cy) * 0.5f * (float)ih - 0.5f);
-    const int y1 = (int)ceilf((1.0f + cy) * 0.5f * (float)ih - 0.5f);
-    if (x0 < 0 || y0 < 0 || x1 > (int)iw || y1 > (int)ih || x1 - x0 < 16 || y1 - y0 < 16) {
-        return r;
-    }
-    r.offset.x = x0;
-    r.offset.y = y0;
-    r.extent.width = (uint32_t)(x1 - x0);
-    r.extent.height = (uint32_t)(y1 - y0);
-    return r;
+    int32_t px[4];
+    hle_fit_pixels(r, iw, ih, px);
+    return (VkRect2D){ { px[0], px[1] },
+                       { (uint32_t)MAX(px[2] - px[0], 0), (uint32_t)MAX(px[3] - px[1], 0) } };
+}
+
+/* The part of the window's image a picture copies: all of it, or the
+ * game's picture alone, what is in sight of it, without the black bars a
+ * 4:3 game has on a 16:9 window (#468). */
+static VkRect2D shot_rect(const float sight[4], uint32_t iw, uint32_t ih)
+{
+    const VkRect2D all = { { 0, 0 }, { iw, ih } }, r = fit_rect(sight, iw, ih);
+    return !g_ps.shot_game || r.extent.width < 16 || r.extent.height < 16 ? all : r;
 }
 
 /* the picture's part of dst (TRANSFER_SRC) into the buffer */
@@ -2363,6 +2335,20 @@ void hle_present_refreshed(uint64_t ns)
 #endif
 }
 
+void hle_present_refresh_rest(unsigned ms)
+{
+#ifdef PRESENT_WAIT
+    const struct timespec till = in_ns(ms * 1000000ull);
+    pthread_mutex_lock(&g_pw.mu);
+    while ((!by_refresh() || !g_pw.sc || g_pw.done >= g_pw.id) && pthread_cond_timedwait(&g_pw.cv, &g_pw.mu, &till) == 0) {
+    }
+    pthread_mutex_unlock(&g_pw.mu);
+#else
+    const struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000};
+    nanosleep(&ts, NULL);
+#endif
+}
+
 bool hle_present_waited(void)
 {
     /* (its image was that of the present nimg before it, free once the one after that is on) */
@@ -2651,7 +2637,7 @@ static bool g_smp_near;
 static void set_src(PsFrame *f, VkDescriptorSet ds, VkImageView src)
 {
     VkDescriptorImageInfo ii = { g_smp_near ? g_ps.smp_near : g_ps.smp, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-    VkDescriptorBufferInfo bi = { g_ps.ubo, (VkDeviceSize)(f - g_ps.fr) * PS_RAMP, 768 + 32 };
+    VkDescriptorBufferInfo bi = { g_ps.ubo, (VkDeviceSize)(f - g_ps.fr) * PS_RAMP, 768 + 48 };
     VkWriteDescriptorSet wr[2] = {
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0,
           .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii },
@@ -2674,9 +2660,10 @@ static void ps_push(VkCommandBuffer cb, const float pc[8])
     T.vkCmdPushConstants(cb, g_ps.pl, st, 0, PS_PUSH, pc);
 }
 
-/* A quad of pipeline p over rect (clip space) into the rendering open. */
-static void quad_ds(VkCommandBuffer cb, PsFrame *f, VkDescriptorSet ds, VkPipeline p, VkImageView src,
-                    const float pc[8], uint32_t w, uint32_t h)
+/* A quad of pipeline p over rect (clip space) into the rendering open, cut
+ * to the pixels of `in`. */
+static void quad_in(VkCommandBuffer cb, PsFrame *f, VkDescriptorSet ds, VkPipeline p, VkImageView src,
+                    const float pc[8], uint32_t w, uint32_t h, VkRect2D in)
 {
 #ifdef XBASED_DOZEN
     if (!p) {
@@ -2685,7 +2672,7 @@ static void quad_ds(VkCommandBuffer cb, PsFrame *f, VkDescriptorSet ds, VkPipeli
 #endif
     set_src(f, ds, src);
     const VkViewport vp = ps_viewport(w, h);
-    const VkRect2D sc = ps_rect((VkRect2D){ { 0, 0 }, { w, h } }, w, h);
+    const VkRect2D sc = ps_rect(in, w, h);
     T.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
     T.vkCmdSetViewport(cb, 0, 1, &vp);
     T.vkCmdSetScissor(cb, 0, 1, &sc);
@@ -2694,31 +2681,24 @@ static void quad_ds(VkCommandBuffer cb, PsFrame *f, VkDescriptorSet ds, VkPipeli
     T.vkCmdDraw(cb, 4, 1, 0, 0);
 }
 
+static void quad_ds(VkCommandBuffer cb, PsFrame *f, VkDescriptorSet ds, VkPipeline p, VkImageView src,
+                    const float pc[8], uint32_t w, uint32_t h)
+{
+    quad_in(cb, f, ds, p, src, pc, w, h, (VkRect2D){ { 0, 0 }, { w, h } });
+}
+
 static void quad(VkCommandBuffer cb, PsFrame *f, unsigned set, VkPipeline p, VkImageView src,
                  const float pc[8], uint32_t w, uint32_t h)
 {
     quad_ds(cb, f, f->set[set], p, src, pc, w, h);
 }
 
-/* The picture's quad, cut to the clip rectangle (hle_present_set_clip) */
-static void quad_clipped(VkCommandBuffer cb, PsFrame *f, unsigned set, VkPipeline p, VkImageView src,
-                         const float pc[8], uint32_t w, uint32_t h)
+/* The picture's quad, cut to the part of the window it is seen in */
+static void quad_sight(VkCommandBuffer cb, PsFrame *f, unsigned set, VkPipeline p, VkImageView src,
+                       const float pc[8], uint32_t w, uint32_t h, const float sight[4])
 {
-    if (g_clip_x >= 1.0f && g_clip_y >= 1.0f) {
-        quad(cb, f, set, p, src, pc, w, h);
-        return;
-    }
-    const float cx = g_clip_x, cy = g_clip_y;
-    set_src(f, f->set[set], src);
-    const VkViewport vp = ps_viewport(w, h);
-    const uint32_t sw = (uint32_t)(cx * (float)w + 0.5f), sh = (uint32_t)(cy * (float)h + 0.5f);
-    const VkRect2D sc = ps_rect((VkRect2D){ { (int32_t)((w - sw) / 2), (int32_t)((h - sh) / 2) }, { sw, sh } }, w, h);
-    T.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
-    T.vkCmdSetViewport(cb, 0, 1, &vp);
-    T.vkCmdSetScissor(cb, 0, 1, &sc);
-    T.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ps.pl, 0, 1, &f->set[set], 0, NULL);
-    ps_push(cb, pc);
-    T.vkCmdDraw(cb, 4, 1, 0, 0);
+    const bool cut = pc[0] < sight[0] || pc[1] < sight[1] || pc[2] > sight[2] || pc[3] > sight[3];
+    quad_in(cb, f, f->set[set], p, src, pc, w, h, cut ? fit_rect(sight, w, h) : (VkRect2D){ { 0, 0 }, { w, h } });
 }
 
 static void rendering_op(VkCommandBuffer cb, VkImageView v, uint32_t w, uint32_t h, VkAttachmentLoadOp op)
@@ -2778,27 +2758,26 @@ static void img_pass_ds(VkCommandBuffer cb, PsFrame *f, VkDescriptorSet ds, PsIm
             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 }
 
-/* The presets' input (g_sl.in): the frame's part in sight (vx, vy: its half
- * sizes in the window's clip space, the place sx, sy cut to the clip and
- * the window) at the console's resolution through the ramp, from src (the
- * frame, or FXAA's of it); then the signal's preset over it into g_sl.mid
- * at the place's width (mw). *out: what the tube's preset (or the window's
- * pass) takes. False: no input (the presets not used this refresh). */
-static bool sl_input(VkCommandBuffer cb, PsFrame *f, VkImageView src, float sx, float sy, float vx, float vy,
-                     uint32_t mw, HleSlangImg *out)
+/* The presets' input (g_sl.in): the frame's part in sight at the console's
+ * resolution through the ramp, from src (the frame, or FXAA's of it); then
+ * the signal's preset over it into g_sl.mid at the place's width (mw). *out:
+ * what the tube's preset (or the window's pass) takes. False: no input (the
+ * presets not used this refresh). */
+static bool sl_input(VkCommandBuffer cb, PsFrame *f, VkImageView src, const HleFit *at, uint32_t mw, HleSlangImg *out)
 {
     const uint32_t scale = g_hle_rscale >= 1.0f ? (uint32_t)g_hle_rscale : 1u;
-    const float fu = vx / sx, fv = vy / sy;     /* the part in sight, of the frame's width and height */
+    const float *r = at->frame, *s = at->sight, sw = s[2] - s[0], sh = s[3] - s[1];
+    const float fu = sw / (r[2] - r[0]), fv = sh / (r[3] - r[1]);   /* the part in sight, of the frame's size */
     uint32_t w = (uint32_t)((float)(g_ps.f.w / scale) * fu + 0.5f), h = (uint32_t)((float)(g_ps.f.h / scale) * fv + 0.5f);
     w = w ? w : 1;
     h = h ? h : 1;
-    if (!g_ps.pipe[P_SLIN] || !img_target(&g_sl.in, w, h, VK_FORMAT_R8G8B8A8_UNORM, "shader presets' input")) {
+    if (!(sw > 0.0f && sh > 0.0f) || !g_ps.pipe[P_SLIN] ||
+        !img_target(&g_sl.in, w, h, VK_FORMAT_R8G8B8A8_UNORM, "shader presets' input")) {
         return false;
     }
-    /* the quad past the image's edges by the part out of sight, moved over
-     * by a crop more on one side (hle_present_set_shift) */
-    const float rect[4] = { (-1.0f - g_shift_x) / fu, (-1.0f - g_shift_y) / fv, (1.0f - g_shift_x) / fu,
-                            (1.0f - g_shift_y) / fv };
+    /* the quad goes past the image's edges by what is out of sight */
+    const float rect[4] = { (r[0] - s[0]) / sw * 2.0f - 1.0f, (r[1] - s[1]) / sh * 2.0f - 1.0f,
+                            (r[2] - s[0]) / sw * 2.0f - 1.0f, (r[3] - s[1]) / sh * 2.0f - 1.0f };
     const float extra[4] = { (float)g_ps.f.w * fu / (float)w, (float)g_ps.f.h * fv / (float)h, 0.0f, 0.0f };
     img_pass_rect(cb, f, f->set[SET_DOWN], &g_sl.in, g_ps.pipe[P_SLIN], src, rect, extra);
     *out = (HleSlangImg){ g_sl.in.img, VK_FORMAT_R8G8B8A8_UNORM, w, h };
@@ -3263,7 +3242,9 @@ static bool host_buf(VkBuffer *b, VkDeviceMemory *m, uint8_t **map, VkDeviceSize
     return true;
 }
 
-static bool ov_make(OvTex *t)
+/* opaque: a game's frame, whose alpha is the game's own business (Burnout 3's
+ * is its bloom's: the picture held over a state's load had holes) */
+static bool ov_make(OvTex *t, bool opaque)
 {
     VkImageCreateInfo ici = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
@@ -3278,6 +3259,7 @@ static bool ov_make(OvTex *t)
     VkImageViewCreateInfo vci = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = t->img, .viewType = VK_IMAGE_VIEW_TYPE_2D,
         .format = VK_FORMAT_R8G8B8A8_UNORM, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+    vci.components.a = opaque ? VK_COMPONENT_SWIZZLE_ONE : VK_COMPONENT_SWIZZLE_IDENTITY;
     VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
                                         .descriptorPool = g_ov.dp, .descriptorSetCount = 1,
                                         .pSetLayouts = &g_ps.dsl };
@@ -3331,7 +3313,7 @@ uint32_t hle_ov_tex_from_screen(uint32_t *w, uint32_t *h)
         id = hle_ov_tex_new(g_ps.f.w, g_ps.f.h);
     }
     OvTex *t = id ? &g_ov.tex[id] : NULL;
-    if (t && !ov_make(t)) {
+    if (t && !ov_make(t, true)) {
         memset(t, 0, sizeof(*t));
         id = 0;
         t = NULL;
@@ -3445,7 +3427,7 @@ static void ov_textures(VkCommandBuffer cb, PsFrame *f)
     for (uint32_t i = 0; i < OV_TEX_MAX; i++) {
         OvTex *t = &g_ov.tex[i];
         if (t->state == 1) {
-            if (!ov_make(t)) {
+            if (!ov_make(t, false)) {
                 hle_log("xbased-hle-back", "present: no %ux%u overlay texture", t->w, t->h);
             }
             t->state = 2;               /* drawn as nothing if it failed */
@@ -3539,9 +3521,9 @@ static uint64_t mix64(uint64_t h, uint64_t v)
 }
 
 /* The picture into comp as the window would show it (p over rect from
- * `from`), and its blur, each when what it shows changed. */
-static void ov_scene(VkCommandBuffer cb, PsFrame *f, unsigned p, const float pc_in[8], VkImageView from,
-                     uint64_t key)
+ * `from`, in sight there), and its blur, each when what it shows changed. */
+static void ov_scene(VkCommandBuffer cb, PsFrame *f, unsigned p, const float pc_in[8], const float sight[4],
+                     VkImageView from, uint64_t key)
 {
     const uint32_t ww = g_ps.wsize.width, wh = g_ps.wsize.height;
     uint64_t k = 0xCBF29CE484222325ull;
@@ -3552,10 +3534,12 @@ static void ov_scene(VkCommandBuffer cb, PsFrame *f, unsigned p, const float pc_
     k = mix64(k, g_ps.cal);
     k = mix64(k, (uint64_t)g_crt << 32 | (uint64_t)g_ps.fmt);
     k = mix64(k, g_look_serial);
-    uint32_t sxy[2];
-    memcpy(&sxy[0], &pc_in[2], 4);
-    memcpy(&sxy[1], &pc_in[3], 4);
-    k = mix64(k, (uint64_t)sxy[0] << 32 | sxy[1]);
+    for (unsigned i = 0; i < 4; i++) {
+        uint32_t at[2];
+        memcpy(&at[0], &pc_in[i], 4);
+        memcpy(&at[1], &sight[i], 4);
+        k = mix64(k, (uint64_t)at[0] << 32 | at[1]);
+    }
     if (!img_target(&g_ov.comp, ww, wh, g_ps.fmt, "overlay")) {
         return;
     }
@@ -3565,7 +3549,8 @@ static void ov_scene(VkCommandBuffer cb, PsFrame *f, unsigned p, const float pc_
                 VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
         rendering(cb, g_ov.comp.view, ww, wh, true);
         if (g_ps.have && g_ps.pipe[p]) {
-            quad(cb, f, SET_WINDOW, g_ps.pipe[p], from, pc_in, ww, wh);   /* the window pass isn't drawn under a cover */
+            /* (the window pass isn't drawn under a cover) */
+            quad_sight(cb, f, SET_WINDOW, g_ps.pipe[p], from, pc_in, ww, wh, sight);
         }
         T.vkCmdEndRendering(cb);
         barrier(cb, g_ov.comp.img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -3833,7 +3818,8 @@ static VkResult hand_over(uint32_t idx, uint64_t id)
     return r;
 }
 
-void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, int down, uint64_t key)
+void hle_present_end(const HleFitIn *want, const HleFit *fit, bool fxaa, int upscale, bool average, int down,
+                     uint64_t key)
 {
     g_ps.shown = false;
     /* the presets (hle_present_set_presets): the tube's scales the picture
@@ -3931,26 +3917,10 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
             g_ps.pipe[P_FXAA] = VK_NULL_HANDLE;     /* no image for it: FXAA off */
         }
     }
-    /* the presets' input: the part in sight at the console's lines (the
-     * signal's preset over it), which goes on as the frame, at its place cut
-     * to what's in sight */
-    HleSlangImg sl_src = { 0 };
-    bool sl = false;
-    const float full_x = sx, full_y = sy;   /* the whole frame's place (hle_present_frame_rect) */
-    if (presets) {
-        const float vx = fminf(fminf(sx, g_clip_x), 1.0f), vy = fminf(fminf(sy, g_clip_y), 1.0f);
-        sl = sl_input(cb, f, src, sx, sy, vx, vy, (uint32_t)(vx * (float)iw + 0.5f), &sl_src);
-        if (sl) {
-            src = sl_src.img == g_sl.mid.img ? g_sl.mid.view : g_sl.in.view;
-            sx = vx;
-            sy = vy;
-        }
-    }
-    const float vis_x = sx, vis_y = sy;
     /* downsampling: a frame at a render scale above `down` averaged into
      * an image at the console's resolution times it, which goes on as the
      * frame (a new frame, FXAA's or not, or a new size: made again) */
-    uint32_t fw = sl ? sl_src.w : g_ps.f.w, fh = sl ? sl_src.h : g_ps.f.h, dw = 0, dh = 0;
+    uint32_t fw = g_ps.f.w, fh = g_ps.f.h, dw = 0, dh = 0;
     const int scale = (int)g_hle_rscale;       /* the scale its slots were made at */
     if (g_ps.have && down > 0 && scale > down && g_ps.pipe[P_DOWN]) {
         dw = g_ps.f.w * (uint32_t)down / (uint32_t)scale;
@@ -3970,53 +3940,40 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
         fw = dw;
         fh = dh;
     }
-    /* Integer scaling (#541): the frame at whole multiples of its pixels,
-     * the largest whose part in sight fits the frame's place (one at least),
-     * its width the multiple nearest to its shape's, on whole pixels of the
-     * window's image, sampled as nearest neighbours: every pixel of it the
-     * same size on the screen. The frame as rendered while it fits once,
-     * else the console's pixels (the frame averaged down into them). Grown
-     * by overscan or the crop, the clip is the multiple's part in sight. */
-    /* (a crop more on one side moves the frame over, hle_present_set_shift;
-     * the presets' input took it already) */
-    const float shx = sl ? 0.0f : g_shift_x, shy = sl ? 0.0f : g_shift_y;
-    float rect[4] = { -sx - sx * shx, -sy - sy * shy, sx - sx * shx, sy - sy * shy };
+    /* The frame's place (vk/fit.h). With integer scaling (#541), at whole
+     * multiples of its pixels and on whole pixels of the window's image,
+     * sampled as nearest neighbours: every pixel of it the same size on the
+     * screen. (The presets take the console's.) */
+    HleFit at = *fit;
     const uint32_t cw = g_ps.f.w / (uint32_t)MAX(scale, 1), ch = g_ps.f.h / (uint32_t)MAX(scale, 1);
-    if (g_ps.have && upscale == HLE_UPSCALE_INTEGER && cw && ch && iw && ih && sx > 0.0f && sy > 0.0f) {
-        const float kx = g_grow_x, ky = g_grow_y;
-        const float bw = sx / kx * (float)iw, bh = sy / ky * (float)ih;     /* the place's pixels */
-        const float a = (sx * (float)iw) / (sy * (float)ih);              /* the whole frame's shape */
-        float uw = (float)fw, uh = (float)fh;
-        if (sl || uh / ky > bh + 0.5f || uw / kx > bw + 0.5f) {
-            uw = (float)cw;
-            uh = (float)ch;
-        }
-        const float k = fmaxf(floorf(bh * ky / uh + 0.0001f), 1.0f);
-        const float nh = k * uh;
-        float kw = fmaxf(roundf(nh * a / uw), 1.0f);
-        kw = fmaxf(fminf(kw, floorf(bw * kx / uw + 0.0001f)), 1.0f);
-        const float nw = kw * uw;
-        const float x0 = floorf(((float)iw - nw) * 0.5f - nw * 0.5f * shx);
-        const float y0 = floorf(((float)ih - nh) * 0.5f - nh * 0.5f * shy);
-        rect[0] = 2.0f * x0 / (float)iw - 1.0f;
-        rect[2] = rect[0] + 2.0f * nw / (float)iw;
-        rect[1] = 2.0f * y0 / (float)ih - 1.0f;
-        rect[3] = rect[1] + 2.0f * nh / (float)ih;
-        sx = nw / (float)iw;
-        sy = nh / (float)ih;
-        if (kx > 1.0f) {
-            g_clip_x = fminf(sx / kx, 1.0f);
-        }
-        if (ky > 1.0f) {
-            g_clip_y = fminf(sy / ky, 1.0f);
+    bool console = false;       /* ... the console's, not the frame's as rendered */
+    if (g_ps.have && upscale == HLE_UPSCALE_INTEGER && cw && ch && iw && ih) {
+        console = hle_fit_whole(want, iw, ih, (float)(presets ? cw : fw), (float)(presets ? ch : fh), (float)cw,
+                                (float)ch, &at);
+    }
+    g_fit = at;
+    /* the presets' input: the part in sight at the console's lines (the
+     * signal's preset over it), which goes on as the frame, at its place cut
+     * to what's in sight */
+    HleSlangImg sl_src = { 0 };
+    const float *rect = at.frame;
+    bool sl = false;
+    if (presets) {
+        sl = sl_input(cb, f, src, &at, (uint32_t)((at.sight[2] - at.sight[0]) * 0.5f * (float)iw + 0.5f), &sl_src);
+        if (sl) {
+            src = sl_src.img == g_sl.mid.img ? g_sl.mid.view : g_sl.in.view;
+            fw = sl_src.w;
+            fh = sl_src.h;
+            rect = at.sight;
         }
     }
+    const VkRect2D seen = fit_rect(at.sight, iw, ih);
     /* the frame's pixels per window pixel: over 1 (either axis) averaged
      * down, under 1 scaled up as chosen; FSR's EASU into its image first
      * (a new frame, or a new size), its RCAS on the way into the window */
-    const float vw = sx * (float)ww, vh = sy * (float)wh;
+    const float vw = (rect[2] - rect[0]) * 0.5f * (float)ww, vh = (rect[3] - rect[1]) * 0.5f * (float)wh;
     const float rx = g_ps.have ? (float)fw / vw : 1.0f, ry = g_ps.have ? (float)fh / vh : 1.0f;
-    const bool area = (rx > 1.01f || ry > 1.01f) && average && g_ps.pipe[P_AREA];
+    const bool area = (rx > 1.01f || ry > 1.01f || console) && average && g_ps.pipe[P_AREA];
     bool fsr = g_ps.have && !area && !crt && (rx < 0.99f || ry < 0.99f) && upscale == HLE_UPSCALE_FSR &&
                g_ps.pipe[P_EASU] && g_ps.pipe[P_RCAS];
     if (fsr && !img_target(&g_ps.up, (uint32_t)(vw + 0.5f), (uint32_t)(vh + 0.5f), VK_FORMAT_R8G8B8A8_UNORM, "FSR")) {
@@ -4030,16 +3987,6 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
         g_ps.up.fxaa = fxaa_done;
         g_ps.up.down = dw != 0;
     }
-    /* where the whole frame went: the presets' pass shows the part in sight
-     * alone, the rest past the window's edges */
-    {
-        const float gx = sl && vis_x > 0.0f ? full_x / vis_x : 1.0f, gy = sl && vis_y > 0.0f ? full_y / vis_y : 1.0f;
-        const float mx = sl ? -full_x * g_shift_x : 0.0f, my = sl ? -full_y * g_shift_y : 0.0f;
-        g_frame_rect[0] = rect[0] * gx + mx;
-        g_frame_rect[1] = rect[1] * gy + my;
-        g_frame_rect[2] = rect[2] * gx + mx;
-        g_frame_rect[3] = rect[3] * gy + my;
-    }
     /* the picture's pass: p over the frame's place, from `from` */
     unsigned p = P_BILINEAR;
     float pc[8] = { rect[0], rect[1], rect[2], rect[3], 0.0f, 0.0f, 0.0f, 0.0f };
@@ -4048,6 +3995,10 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
         p = P_AREA;
         pc[4] = rx;
         pc[5] = ry;
+        /* a frame pixel at least, so that an axis scaled up is smooth; with
+         * whole multiples just what each pixel covers, the console's stay
+         * the same size with hard edges */
+        pc[6] = console ? 0.0f : 1.0f;
     } else if (fsr) {
         p = P_RCAS;
         pc[4] = 0.8705506f;                 /* sharpness 0.2 stops: 2^-0.2 (FsrRcasCon, AMD's sample's) */
@@ -4059,6 +4010,11 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
         pc[5] = sl ? 1.0f : (float)(dw ? down : hle_host_render_scale());   /* the console's lines: the frame's over it */
         pc[6] = crt_group((float)fh / pc[5], vh);
         from = src;
+        /* its glass is the part in sight: the curve and the corners go by it */
+        const float w = rect[2] - rect[0], h = rect[3] - rect[1];
+        const float glass[4] = { (at.sight[0] - rect[0]) / w, (at.sight[1] - rect[1]) / h,
+                                 (at.sight[2] - at.sight[0]) / w, (at.sight[3] - at.sight[1]) / h };
+        memcpy(g_ps.ubo_map + (size_t)g_ps.cur * PS_RAMP + 768 + 32, glass, sizeof(glass));
     }
     /* the overlay: its textures first, the picture as one under a cover */
     const bool ov = g_ov.on && ov_init();
@@ -4071,7 +4027,7 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
     bool ov_vdone = false;       /* the overlay's vertices in this frame's buffer */
     if (ov) {
         if (cover && (g_ov.scene || g_ov.blur)) {
-            ov_scene(cb, f, p, pc, from, key);
+            ov_scene(cb, f, p, pc, at.sight, from, key);
             scene_ok = g_ov.comp.serial != 0;
         }
         ov_targets(cb, f, scene_ok, &ov_vdone);
@@ -4098,15 +4054,13 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
         g_sl.frames++;      /* (the shaders' FrameCount, as below) */
     }
     if (sl && tube && !cover && !black) {
-        const uint32_t x0 = (uint32_t)((1.0f - sx) * 0.5f * (float)iw + 0.5f);
-        const uint32_t y0 = (uint32_t)((1.0f - sy) * 0.5f * (float)ih + 0.5f);
-        tvp[0] = (float)x0;
-        tvp[1] = (float)y0;
-        tvp[2] = (float)(iw > 2 * x0 ? iw - 2 * x0 : 1);
-        tvp[3] = (float)(ih > 2 * y0 ? ih - 2 * y0 : 1);
+        tvp[0] = (float)seen.offset.x;
+        tvp[1] = (float)seen.offset.y;
+        tvp[2] = (float)MAX(seen.extent.width, 1u);
+        tvp[3] = (float)MAX(seen.extent.height, 1u);
         const HleSlangImg out = { dst, g_ps.fmt, iw, ih + g_ps.top };
-        const float at[4] = { tvp[0], tvp[1] + (float)g_ps.top, tvp[2], tvp[3] };
-        tube_drawn = hle_slang_frame(tube, cb, g_sl.frames, &sl_src, &out, at, g_sl.sub, g_sl.cur_nsub, 60.0f);
+        const float vp[4] = { tvp[0], tvp[1] + (float)g_ps.top, tvp[2], tvp[3] };
+        tube_drawn = hle_slang_frame(tube, cb, g_sl.frames, &sl_src, &out, vp, g_sl.sub, g_sl.cur_nsub, 60.0f);
     }
     bool shot = false;
     if (g_ps.shot_want && !__atomic_load_n(&g_sj.busy, __ATOMIC_ACQUIRE)) {
@@ -4114,7 +4068,7 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
             shot_ended(false, "the window's pictures can't be copied (its swapchain has no transfer source)");
             g_ps.shot_want = false;
         } else {
-            g_ps.shot_rect = shot_rect(sx, sy, iw, ih);
+            g_ps.shot_rect = shot_rect(at.sight, iw, ih);
             if (!shot_buf((VkDeviceSize)g_ps.shot_rect.extent.width * g_ps.shot_rect.extent.height * 4)) {
                 shot_ended(false, "no memory for its copy");
                 g_ps.shot_want = false;
@@ -4129,7 +4083,7 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
     if (g_ps.have && !cover && !black) {
         if (!tube_drawn) {
             g_smp_near = p == P_BILINEAR && (upscale == HLE_UPSCALE_NEAREST || upscale == HLE_UPSCALE_INTEGER);
-            quad_clipped(cb, f, SET_WINDOW, g_ps.pipe[p], from, pc, iw, ih);
+            quad_sight(cb, f, SET_WINDOW, g_ps.pipe[p], from, pc, iw, ih, at.sight);
             g_smp_near = false;
         }
         if (shot && g_ps.shot_game) {
@@ -4164,10 +4118,10 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
         if (sl) {
             const HleSlangImg in = { g_sl.in.img, VK_FORMAT_R8G8B8A8_UNORM, g_sl.in.w, g_sl.in.h };
             if (!tube_drawn) {
-                tvp[0] = (1.0f - sx) * 0.5f * (float)iw;
-                tvp[1] = (1.0f - sy) * 0.5f * (float)ih;
-                tvp[2] = sx * (float)iw;
-                tvp[3] = sy * (float)ih;
+                tvp[0] = (float)seen.offset.x;
+                tvp[1] = (float)seen.offset.y;
+                tvp[2] = (float)seen.extent.width;
+                tvp[3] = (float)seen.extent.height;
             }
             sl_log(&in, &sl_src, tvp);
             if (!tube_drawn || g_sl.cur_nsub <= 1 || (g_sl.sub == g_sl.cur_nsub && g_sl.sub_moved)) {

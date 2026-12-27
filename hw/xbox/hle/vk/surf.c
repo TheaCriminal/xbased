@@ -265,6 +265,15 @@ static HleVkSurf *surf_new(const HleSurfDesc *d, uint32_t scale);
 HleVkSurf *hle_surf_define(const HleSurfDesc *d)
 {
     HleVkSurf *s = hle_surf_get(d->id);
+    if (s && s->d.xfmt != d->xfmt && hle_xfmt_alpha(s->d.xfmt) == d->xfmt) {
+        /* X8R8G8B8 till now, with alpha from here on (pb/pbdraw.c
+         * object_as): the same image, its sampled views made again */
+        retire_view(s->sview);
+        retire_view(s->cube_view);
+        retire_view(s->oview);
+        s->sview = s->cube_view = s->oview = VK_NULL_HANDLE;
+        s->d.xfmt = d->xfmt;
+    }
     if (s && s->d.xfmt == d->xfmt && s->d.w == d->w && s->d.h == d->h &&
         s->d.parent == d->parent && s->d.levels == d->levels && s->d.faces == d->faces &&
         s->d.level == d->level && s->d.face == d->face && s->d.native == d->native) {
@@ -631,7 +640,7 @@ VkImage hle_surf_scratch(VkFormat fmt, uint32_t w, uint32_t h)
 }
 
 VkImage hle_surf_down(VkCommandBuffer cb, HleVkSurf *o, VkImageLayout layout,
-                      uint32_t level, uint32_t layer, uint32_t w, uint32_t h)
+                      uint32_t level, uint32_t layer, uint32_t w, uint32_t h, bool exact)
 {
     VkFormatProperties fp;
     vkGetPhysicalDeviceFormatProperties(g_hvk.phys, o->fmt, &fp);
@@ -641,14 +650,18 @@ VkImage hle_surf_down(VkCommandBuffer cb, HleVkSurf *o, VkImageLayout layout,
     if (!d) {
         return VK_NULL_HANDLE;
     }
-    bool lin = fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    const bool lin = !exact && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
+    /* (an even scale's middle falls between two pixels: from a source that
+     * starts one later, each texel's is the one after it, the one that the
+     * fill rule gives a point on an edge) */
+    const uint32_t sw = MAX(o->w >> level, 1u), sh = MAX(o->h >> level, 1u);
+    const uint32_t cx = exact && !(sw / w & 1), cy = exact && !(sh / h & 1);
     hle_img_barrier(cb, d, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkImageBlit2 r = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
         .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1 },
-        .srcOffsets = { { 0, 0, 0 }, { (int32_t)MAX(o->w >> level, 1u),
-                                       (int32_t)MAX(o->h >> level, 1u), 1 } },
+        .srcOffsets = { { (int32_t)cx, (int32_t)cy, 0 }, { (int32_t)sw, (int32_t)sh, 1 } },
         .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
         .dstOffsets = { { 0, 0, 0 }, { (int32_t)w, (int32_t)h, 1 } } };
     VkBlitImageInfo2 bi = {
@@ -827,8 +840,40 @@ void hle_surf_written(HleVkSurf *s)
     s->wgen = ++s_gen;                          /* never repeats, across surfaces too */
 }
 
+/* A pass over a target that is in the layout `to` already, so only passes
+ * wrote it: what they drew and cleared before what this one loads, tests and
+ * reads. */
+static void pass_after_pass(VkCommandBuffer cb, HleVkSurf *s, VkImageLayout to)
+{
+    const bool color = (s->aspect & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
+    VkImageMemoryBarrier2 b = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .srcStageMask = color ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT :
+                        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+        .srcAccessMask = color ? VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT : VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+        .oldLayout = to, .newLayout = to,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = s->img, .subresourceRange = { s->aspect, 0, 1, 0, 1 } };
+    b.dstStageMask = b.srcStageMask;
+    b.dstAccessMask = b.srcAccessMask | (color ? VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT
+                                               : VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
+    if (reads_itself(to)) {
+        /* (wherever the stages read it: a barrier inside the pass orders a
+         * pixel's own only) */
+        b.dstStageMask |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        b.dstAccessMask |= to == VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR ? VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT
+                                                                          : VK_ACCESS_2_SHADER_READ_BIT;
+    }
+    VkDependencyInfo di = {
+        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b };
+    T.vkCmdPipelineBarrier2(cb, &di);
+}
+
 void hle_surf_transition(VkCommandBuffer cb, HleVkSurf *s, VkImageLayout to)
 {
+    const bool again = s->rec_gen == g_rec_gen; /* this recording used it already */
     s->rec_gen = g_rec_gen;                     /* every recorded use goes through here */
     if (s->general) {
         general_use(cb, s, to);
@@ -844,27 +889,23 @@ void hle_surf_transition(VkCommandBuffer cb, HleVkSurf *s, VkImageLayout to)
          * (the synchronization validation's write after write). */
         hle_img_barrier(cb, s->img, s->aspect, to, to);
     } else if (to == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT) {
-        /* A pass whose draw samples the target it renders, after the last
-         * pass's draws and clears into it (in the layout all along, so only
-         * those wrote it): their writes seen by the stages' reads wherever
-         * they read (a barrier inside the pass orders a pixel's own only),
-         * the vertex work of the next pass not held back for them. */
-        VkImageMemoryBarrier2 b = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-            .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-            .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
-                             VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-            .oldLayout = to, .newLayout = to,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = s->img, .subresourceRange = { s->aspect, 0, 1, 0, 1 } };
-        VkDependencyInfo di = {
-            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-            .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b };
-        T.vkCmdPipelineBarrier2(cb, &di);
+        /* a pass whose draw samples the target it renders, after the last
+         * pass's draws and clears into it */
+        pass_after_pass(cb, s, to);
+    } else if (again && (to == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+                         to == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
+                         to == VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR)) {
+        /* A target gone back to: cleared or drawn, another one rendered, and
+         * now on with it. Vulkan puts two passes' work on an attachment in
+         * order by barriers alone. A GPU that draws straight into memory does
+         * it by itself; one that works in tiles stores and loads the target
+         * through its caches, a coarse depth buffer beside it. Fable clears
+         * its picture, renders its shadow map and comes back, and on an
+         * Adreno 830 the sky showed through 8x8 blocks along its walls' edges
+         * in one picture of six (#925). (The validation layer only tells with
+         * syncval_load_op_after_store_op_validation. The first pass of a
+         * recording has the barrier the recording begins with.) */
+        pass_after_pass(cb, s, to);
     }
 }
 

@@ -64,6 +64,8 @@ void nc_ke_port_queue(NcKernel *k, uint32_t port, uint32_t key, uint32_t ctx, ui
 {
     (void)k; (void)port; (void)key; (void)ctx; (void)status; (void)info;
 }
+static uint32_t g_port_gone;     /* the port whose object went last */
+void nc_ke_port_gone(uint32_t obj) { g_port_gone = obj; }
 static uint64_t g_later_ns;      /* the guest's clock, put forward */
 uint64_t nc_ke_now_ns(void)
 {
@@ -83,6 +85,16 @@ void nc_kernel_trace_trigger(const char *what) { (void)what; }
 bool nc_xc_security_sector(NcKernel *k, uint8_t *d, uint32_t n) { (void)k; (void)d; (void)n; return false; }
 void nc_vm_pin(NcVm *vm, uint32_t pa, bool known, int lock) { (void)vm; (void)pa; (void)known; (void)lock; }
 uint32_t nc_vm_alloc_phys_high(NcVm *vm, uint32_t len) { (void)vm; (void)len; return UINT32_MAX; }
+bool nc_mm_make_room(NcKernel *k, uint32_t want) { (void)k; (void)want; return false; }
+void nc_mm_log_use(NcKernel *k, const char *why) { (void)k; (void)why; }
+uint32_t nc_vm_free_bytes(const NcVm *vm) { (void)vm; return 0; }
+void nc_vm_free_runs(const NcVm *vm, char *buf, size_t len)
+{
+    (void)vm;
+    if (len) {
+        buf[0] = 0;
+    }
+}
 void nc_vm_free_phys(NcVm *vm, uint32_t pa, uint32_t len) { (void)vm; (void)pa; (void)len; }
 /* the disc's other image formats (xdvdfs.c): none here */
 bool nc_chd_attach(int fd) { (void)fd; return false; }
@@ -455,6 +467,28 @@ static void test_partitions(void)
     printf("%s a superblock written to any partition stays in the kernel's tables\n", g_fail == before ? "PASS" : "FAIL");
 }
 
+/* A drive by itself is its volume and not a folder, with a "\\" after it (the
+ * name's or its link's) the folder at its root (#363). */
+static void test_volumes(void)
+{
+    const int before = g_fail;
+    uint32_t h;
+#define P5 "\\Device\\Harddisk0\\Partition5"
+    CHECK(nt_create(P5, GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &h) == 0xC0000103u);
+    CHECK(nt_create(P5, GENERIC_READ, 3, FILE_OPEN, SYNC, &h) == ST_OK && nt_close(h) == ST_OK);
+    CHECK(nt_create(P5 "\\", GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &h) == ST_OK && nt_close(h) == ST_OK);
+    CHECK(link_make("\\??\\Z:", P5) == ST_OK && link_make("\\??\\Y:", P5 "\\") == ST_OK &&
+          link_make("\\??\\T:", P1 "\\saves") == ST_OK);
+    CHECK(!strcmp(link_to("\\??\\Z:"), P5));
+    CHECK(!strcmp(link_to("\\??\\Y:"), P5 "\\"));
+    CHECK(nt_create("\\??\\z:", GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &h) == 0xC0000103u);
+    CHECK(nt_create("\\??\\Z:\\", GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &h) == ST_OK && nt_close(h) == ST_OK);
+    CHECK(nt_create("\\??\\Y:", GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &h) == ST_OK && nt_close(h) == ST_OK);
+    CHECK(nt_create("\\??\\T:", GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &h) == ST_OK && nt_close(h) == ST_OK);
+#undef P5
+    printf("%s a drive by itself is no folder, its root is\n", g_fail == before ? "PASS" : "FAIL");
+}
+
 /* Partition0 is the disk raw: no file system to rename into or delete from. */
 static void test_partition0(void)
 {
@@ -484,19 +518,19 @@ static void test_handle_order(void)
     const int before = g_fail;
     uint32_t h[6], again, x;
     for (unsigned i = 0; i < 6; i++) {
-        CHECK(nt_create(P1, GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &h[i]) == ST_OK);
+        CHECK(nt_create(P1 "\\", GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &h[i]) == ST_OK);
         CHECK(!i || h[i] == h[i - 1] + 4);
     }
     CHECK(nt_close(h[2]) == ST_OK);
-    CHECK(nt_create(P1, GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &again) == ST_OK && again == h[2]);
+    CHECK(nt_create(P1 "\\", GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &again) == ST_OK && again == h[2]);
     CHECK(nt_close(h[1]) == ST_OK && nt_close(h[4]) == ST_OK && nt_close(h[0]) == ST_OK);
     CHECK(nt_close(h[4]) != ST_OK);         /* closed already: its place in the order stays */
     /* the table loaded from a state: the order with it */
     CHECK(nc_ob_more_reset(0));
-    CHECK(nt_create(P1, GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &x) == ST_OK && x == h[0]);
-    CHECK(nt_create(P1, GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &x) == ST_OK && x == h[4]);
-    CHECK(nt_create(P1, GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &x) == ST_OK && x == h[1]);
-    CHECK(nt_create(P1, GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &x) == ST_OK && x == h[5] + 4);
+    CHECK(nt_create(P1 "\\", GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &x) == ST_OK && x == h[0]);
+    CHECK(nt_create(P1 "\\", GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &x) == ST_OK && x == h[4]);
+    CHECK(nt_create(P1 "\\", GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &x) == ST_OK && x == h[1]);
+    CHECK(nt_create(P1 "\\", GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &x) == ST_OK && x == h[5] + 4);
     CHECK(nc_ob_lookup(&g_k, h[3] | 1, NULL) == nc_ob_lookup(&g_k, h[3], NULL) && nc_ob_lookup(&g_k, h[3], NULL));
     CHECK(!nc_ob_lookup(&g_k, 0, NULL) && !nc_ob_lookup(&g_k, 3, NULL) && !nc_ob_lookup(&g_k, 0xFFFFFFFFu, NULL));
     CHECK(nt_close(x) == ST_OK);
@@ -505,16 +539,16 @@ static void test_handle_order(void)
     g_k.handle_table[0].type = g_k.handle_table[h[1] / 4].type = g_k.handle_table[h[3] / 4].type = NC_OB_THREAD;
     g_k.handle_table[x / 4].type = NC_OB_THREAD;
     CHECK(nc_ob_more_reset(0));
-    CHECK(nt_create(P1, GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &x) == ST_OK && x == h[1]);
-    CHECK(nt_create(P1, GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &x) == ST_OK && x == h[3]);
-    CHECK(nt_create(P1, GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &x) == ST_OK && x == h[5] + 4);
+    CHECK(nt_create(P1 "\\", GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &x) == ST_OK && x == h[1]);
+    CHECK(nt_create(P1 "\\", GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &x) == ST_OK && x == h[3]);
+    CHECK(nt_create(P1 "\\", GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &x) == ST_OK && x == h[5] + 4);
     CHECK(nt_close(x) == ST_OK);
     /* a list that goes round (a damaged state) is made again too */
     CHECK(nt_close(h[1]) == ST_OK && nt_close(h[3]) == ST_OK);
     g_k.handle_table[h[1] / 4].type = g_k.handle_table[0].type;
     CHECK(nc_ob_more_reset(0));
-    CHECK(nt_create(P1, GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &x) == ST_OK && x == h[1]);
-    CHECK(nt_create(P1, GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &x) == ST_OK && x == h[3]);
+    CHECK(nt_create(P1 "\\", GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &x) == ST_OK && x == h[1]);
+    CHECK(nt_create(P1 "\\", GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &x) == ST_OK && x == h[3]);
     for (unsigned i = 0; i < 6; i++) {
         CHECK(nt_close(h[i]) == ST_OK);
     }
@@ -530,7 +564,7 @@ static void test_handles(void)
     const int before = g_fail;
     static uint32_t held[NC_HANDLES_MAX];
     uint32_t h0 = 0, h, st;
-    CHECK(nt_create(P1, GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &h0) == ST_OK);
+    CHECK(nt_create(P1 "\\", GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &h0) == ST_OK);
     enum NcObType type = NC_OB_TYPES;
     const uint32_t obj = nc_ob_lookup(&g_k, h0, &type);
     CHECK(obj && type == NC_OB_FILE);
@@ -558,12 +592,12 @@ static void test_handles(void)
      * table's fixed part), handles to spare: the next open fails with
      * nothing left open, and a close lets one more in */
     n = 0;
-    while (n < NC_HANDLES_MAX && (st = nt_create(P1, GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &h)) == ST_OK) {
+    while (n < NC_HANDLES_MAX && (st = nt_create(P1 "\\", GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &h)) == ST_OK) {
         held[n++] = h;
     }
     CHECK(st == NC_STATUS_INSUFFICIENT_RESOURCES && n >= NC_HANDLES_FIXED - 8 && n <= NC_HANDLES_FIXED);
     CHECK(n && nt_close(held[--n]) == ST_OK);
-    CHECK(nt_create(P1, GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &h) == ST_OK);
+    CHECK(nt_create(P1 "\\", GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &h) == ST_OK);
     CHECK(nt_close(h) == ST_OK);
     while (n) {
         CHECK(nt_close(held[--n]) == ST_OK);
@@ -604,6 +638,86 @@ static void test_long_path(void)
     CHECK(nt_create(path, GENERIC_WRITE, 3, FILE_OPEN_IF, SYNC, &h) != ST_OK);
     CHECK(nt_delete(path) != ST_OK);
     printf("%s a host path longer than the kernel's buffers is no path\n", g_fail == before ? "PASS" : "FAIL");
+}
+
+/* A title's saves have each its own second, in the order they had, whatever
+ * the host's folders say (#646); another folder's entries keep theirs */
+static void test_save_dates(void)
+{
+    const int before = g_fail;
+    static const char *const dir[] = {"UDATA/4156002d", "UDATA/other"}, *const name[] = {"AA", "BB", "CC", "DD"};
+    static const long at[] = {1000000007, 1000000005, 1000000005, 1000000005};
+    char p[600];
+    snprintf(p, sizeof(p), "%s/Partition1/UDATA", g_root);
+    mkdir(p, 0775);
+    for (unsigned i = 0; i < 2; i++) {
+        snprintf(p, sizeof(p), "%s/Partition1/%s", g_root, dir[i]);
+        mkdir(p, 0775);
+        for (unsigned s = 0; s < 4; s++) {
+            snprintf(p, sizeof(p), "%s/Partition1/%s/%s", g_root, dir[i], name[s]);
+            mkdir(p, 0775);
+            const struct timespec ts[2] = {{.tv_sec = at[s]}, {.tv_sec = at[s]}};
+            CHECK(utimensat(AT_FDCWD, p, ts, 0) == 0);
+        }
+        uint32_t h;
+        CHECK(nt_create(i ? P1 "\\UDATA\\other" : P1 "\\UDATA\\4156002d", GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &h) == ST_OK);
+        long got[4] = {0};
+        for (unsigned s = 0; s < 4; s++) {
+            CHECK(listed(h, name[s]));
+            const uint32_t info = SCRATCH;
+            const uint64_t t = (uint64_t)rd(info + 8 + 8 * 2 + 4) << 32 | rd(info + 8 + 8 * 2);
+            got[s] = (long)(t / 10000000 - 11644473600ull);
+        }
+        CHECK(nt_close(h) == ST_OK);
+        unsigned same = 0;
+        for (unsigned s = 0; s < 4; s++) {
+            same += got[s] == at[s];
+            for (unsigned o = 0; o < s; o++) {
+                CHECK(i || got[o] != got[s]);
+            }
+        }
+        CHECK(i ? same == 4 : got[0] == 1000000011 && same == 1);
+    }
+    printf("%s a title's saves have each its own second\n", g_fail == before ? "PASS" : "FAIL");
+}
+
+/* A completion port lasts as long as a handle or an open file has it, in
+ * whichever order they close (#922). */
+static uint32_t port_for(uint32_t file, uint32_t *handle)
+{
+    const uint32_t port = nc_ob_create(&g_k, NC_OB_IOCOMPLETION, NC_PORT_SIZE);
+    *handle = nc_ob_handle(&g_k, port, NC_OB_IOCOMPLETION);
+    wr(BUF, *handle);
+    wr(BUF + 4, 0x1234);
+    const uint32_t a[5] = {file, SCRATCH, BUF, 8, 30 /* FileCompletionInformation */};
+    CHECK((uint32_t)call("NtSetInformationFile", a) == ST_OK);
+    return port;
+}
+
+static void test_ports(void)
+{
+    const int before = g_fail;
+    uint32_t f[2], h, h2;
+    for (int i = 0; i < 2; i++) {
+        CHECK(nt_create(P1 "\\saves\\port.sav", GENERIC_READ, 3, FILE_OPEN_IF, NOT_DIR, &f[i]) == ST_OK);
+    }
+    const int slot = nc_io_async_slot(&g_k, nc_ob_lookup(&g_k, f[0], NULL));
+    CHECK(slot >= 0);
+    g_port_gone = 0;
+    uint32_t port = port_for(f[0], &h);
+    CHECK(slot >= 0 && nc_io_file_port((unsigned)slot)->port == port && nc_io_file_port((unsigned)slot)->key == 0x1234);
+    CHECK(nt_close(h) == ST_OK && !g_port_gone);        /* the file still has it */
+    CHECK(nt_close(f[0]) == ST_OK && g_port_gone == port);
+    CHECK(slot >= 0 && !nc_io_file_port((unsigned)slot)->port);
+    g_port_gone = 0;
+    port = port_for(f[1], &h);
+    const uint32_t port2 = port_for(f[1], &h2);         /* another in its place */
+    CHECK(!g_port_gone);
+    CHECK(nt_close(h) == ST_OK && g_port_gone == port); /* no file had it any more */
+    g_port_gone = 0;
+    CHECK(nt_close(f[1]) == ST_OK && !g_port_gone);
+    CHECK(nt_close(h2) == ST_OK && g_port_gone == port2);
+    printf("%s a completion port goes with its last handle and file\n", g_fail == before ? "PASS" : "FAIL");
 }
 
 /* No state while the title's save is being written, and one again once its
@@ -701,10 +815,13 @@ int main(void)
     test_dotdot();
     test_links();
     test_partitions();
+    test_volumes();
     test_partition0();
+    test_save_dates();
     test_handle_order();
     test_handles();
     test_long_path();
+    test_ports();
     test_state_while_saving();
     test_state();
 

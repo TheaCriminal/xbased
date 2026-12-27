@@ -212,7 +212,9 @@ size_t hle_ff_ps_glsl(const HleFfPsKey *k, char *buf, size_t cap)
                 "    if (!(%s)) discard; }\n",
             k_cmp[k->alpha_func]);
     }
-    if (k->fbfetch & HLE_FB_ZEQ) {
+    if ((k->fbfetch & HLE_FB_ZEQ) && k->wbuf) {
+        put(&b, HLE_ZEQ_WTEST_GLSL, HLE_ZEQ_STEP_GLSL(k->fbfetch));
+    } else if (k->fbfetch & HLE_FB_ZEQ) {
         put(&b, "%s", HLE_ZEQ_TEST_GLSL(k->fbfetch));
     }
     put(&b, "  oColor = %s;\n", k->out_bgra ? "cur.bgra" : "cur");

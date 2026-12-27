@@ -1,8 +1,8 @@
 # Every package of a release but the Xbox's, each built on a machine of its
 # own system with BUILDING.md's commands. It runs when a branch named
 # release-<version> is pushed, or by hand from the Actions tab, and the
-# packages end up in the run's artifacts. The APK comes with a debug key:
-# the release's is put on it afterwards, so that key is never here.
+# packages end up in the run's artifacts. The APK is built with a debug key
+# and signed with the release's in a job of its own.
 
 name: Packages
 
@@ -257,6 +257,58 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: android-arm64-debug-key
+          path: dist/*.apk
+          retention-days: 7
+          if-no-files-found: error
+
+  # The key of the releases is in the environment android-signing, which only
+  # the release-* branches can use, and only this job asks for it: nothing the
+  # build downloads runs beside it.
+  android-sign:
+    name: Android, signed
+    needs: android
+    if: github.repository == 'crazyriddler/xbased' && startsWith(github.ref, 'refs/heads/release-')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    environment:
+      name: android-signing
+      deployment: false
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: android-arm64-debug-key
+          path: in
+
+      - name: Sign
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          CERTIFICATE: a7931fe486f414eb20bf841fffe0e561a15da673b9d118c32d54d56c6aa4b9f1
+        run: |
+          BT=$ANDROID_HOME/build-tools/36.1.0
+          if [ ! -d "$BT" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.1.0" < <(yes) > /dev/null
+          fi
+          apksigner() { "$JAVA_HOME_21_X64/bin/java" -jar "$BT/lib/apksigner.jar" "$@"; }
+          APK=$(basename in/*.apk)
+          KEY=$RUNNER_TEMP/release.p12
+          trap 'rm -f "$KEY"' EXIT
+          (umask 077 && base64 -d <<< "$KEYSTORE" > "$KEY")
+          mkdir dist
+          apksigner sign --ks "$KEY" --ks-key-alias xbased --ks-pass env:KEYSTORE_PASSWORD \
+            --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true \
+            --v4-signing-enabled false --out "dist/$APK" "in/$APK"
+          apksigner verify --print-certs "dist/$APK" | tee certs.txt
+          grep -q "certificate SHA-256 digest: $CERTIFICATE" certs.txt
+          "$BT/zipalign" -c -P 16 4 "dist/$APK"
+          sha256sum "dist/$APK"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-arm64
           path: dist/*.apk
           retention-days: 7
           if-no-files-found: error
