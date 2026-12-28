@@ -66,6 +66,21 @@ static void test_program(void)
     HT_CHECK(strstr(buf, "layout(location = 0) flat out vec4 vDiffuse;") != NULL);
 }
 
+/* the product by the smaller factor (HLE_QUIRK_MULZ_MIN): the sum picked whole, none of the usual text left */
+static void test_mulz_min(void)
+{
+    HleVshKey k = { .in_mask = (1u << 0) | (1u << 3) | (1u << 4) };
+    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, -1, buf, sizeof(buf)) > 0);
+    HT_CHECK(strstr(buf, "madz") == NULL && strstr(buf, "greaterThan(z, vec4(0.0))") != NULL);
+    g_hle_glsl_mulz_min = true;
+    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, -1, buf, sizeof(buf)) > 0);
+    dump("vsh_mulz_min");
+    HT_CHECK(strstr(buf, "(madz(oPos.xyzw, R1.xxxx, c[59].xyzw))") != NULL);
+    HT_CHECK(strstr(buf, "mulz(oPos.xyzz, c[58].xyzz)") != NULL);
+    HT_CHECK(strstr(buf, "greaterThan(z, vec4(0.0))") == NULL && strstr(buf, "equal(a, vec4(0.0))") == NULL);
+    g_hle_glsl_mulz_min = false;
+}
+
 /* what a program reads of the constant block (pb/pbdraw.c copies only that) */
 static void test_uses(void)
 {
@@ -204,6 +219,7 @@ static void test_screen_place(void)
 int main(void)
 {
     HT_RUN(test_program);
+    HT_RUN(test_mulz_min);
     HT_RUN(test_uses);
     HT_RUN(test_attr_kinds);
     HT_RUN(test_no_final);

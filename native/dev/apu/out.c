@@ -89,7 +89,16 @@ static struct {
     bool drain_on, drain_stop;
     /* the stream's shape as opened (the process's, with the stream) */
     int open_channels, open_samples;
+    int fine;                /* nc_speed_fine as the stream plays it */
 } g_out = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+/* SDL follows the default device itself (a headset plugged in, the default
+ * changed in Windows' settings): one stream, kept for the process (each
+ * run's open takes it over; a run of another shape opens a new one). Its
+ * callback asks for what the device will play next; the ring gives it,
+ * padded with silence. The volume is the front end's, kept too. */
+static SDL_AudioStream *g_sdl;
+static float g_volume = 1.0f;
 
 int apu_out_queued(void)
 {
@@ -149,10 +158,26 @@ static void push_fast(const int16_t *frame, unsigned n)
     push(o, FAST_FRAME * 2 * ch);
 }
 
+/* The console a little faster or slower than its own speed (nc_speed_fine):
+ * the device takes its sound as much faster or slower, up to a third of a
+ * semitone higher or lower. (mu held) */
+static void play_fine(void)
+{
+    g_out.fine = nc_speed_fine();
+    if (g_sdl) {
+        SDL_SetAudioStreamFrequencyRatio(g_sdl, 1.0f + (float)g_out.fine / 1e6f);
+    }
+}
+
 /* The frame thread's, a frame of 256 samples */
 void apu_out_push(const void *frame, int bytes)
 {
     const unsigned n = nc_speed();
+    if (nc_speed_fine() != g_out.fine) {
+        pthread_mutex_lock(&g_out.mu);
+        play_fine();
+        pthread_mutex_unlock(&g_out.mu);
+    }
     if (n > 1) {
         push_fast(frame, n);
         return;
@@ -233,14 +258,6 @@ static void fill(uint8_t *stream, int bytes)
     __atomic_sub_fetch(&g_out.inside, 1, __ATOMIC_RELEASE);
 }
 
-/* SDL follows the default device itself (a headset plugged in, the default
- * changed in Windows' settings): one stream, kept for the process (each
- * run's open takes it over; a run of another shape opens a new one). Its
- * callback asks for what the device will play next; the ring gives it,
- * padded with silence. The volume is the front end's, kept too. */
-static SDL_AudioStream *g_sdl;
-static float g_volume = 1.0f;
-
 /* The frames asked of the device at a time. 512 (10.7 ms), Windows's.
  *
  * PulseAudio sets its whole buffer as big as that and asks for it in
@@ -314,12 +331,12 @@ static void *drain_thread(void *arg)
 {
     static uint8_t buf[16384];      /* (scratch: one drain thread at a time) */
     const int len = MIN(g_out.samples * OUT_FRAME_BYTES, (int)sizeof(buf));
-    const int64_t period_ns = (int64_t)(len / OUT_FRAME_BYTES) * 1000000000LL / OUT_RATE;
+    const int64_t frames_ns = (int64_t)(len / OUT_FRAME_BYTES) * 1000000000LL / OUT_RATE;
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     int64_t next = (int64_t)t0.tv_sec * 1000000000LL + t0.tv_nsec;
     while (!__atomic_load_n(&g_out.drain_stop, __ATOMIC_ACQUIRE)) {
-        next += period_ns;
+        next += frames_ns * 1000000 / (1000000 + nc_speed_fine());
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
         const int64_t left = next - ((int64_t)now.tv_sec * 1000000000LL + now.tv_nsec);
@@ -379,6 +396,7 @@ int apu_out_open(int capacity_bytes, int samples, pthread_cond_t *wake)
         }
 #endif
     }
+    play_fine();
     pthread_mutex_unlock(&g_out.mu);
     __atomic_store_n(&g_out.live, true, __ATOMIC_SEQ_CST);
     if (!g_sdl) {

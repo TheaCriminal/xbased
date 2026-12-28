@@ -352,7 +352,7 @@ bool hle_pipe_queue(uint64_t hash, const void *key, uint64_t vsh, const uint32_t
     return ok;
 }
 
-bool hle_pipe_take(uint64_t *hash, VkPipeline *p, HlePbResult *r, uint64_t *vsh)
+bool hle_pipe_take(uint64_t *hash, VkPipeline *p, HlePbResult *r)
 {
     if (!hle_atomic_read(&g_pa.ready)) {
         return false;
@@ -370,7 +370,6 @@ bool hle_pipe_take(uint64_t *hash, VkPipeline *p, HlePbResult *r, uint64_t *vsh)
     *hash = j->hash;
     *p = j->pipe;
     *r = j->r;
-    *vsh = j->vsh;
     if (j->r == HLE_PB_OK) {
         hle_pipe_record(j->hash, j->key, j->vsh, j->tok, j->nslots);
     }

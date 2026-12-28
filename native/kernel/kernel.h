@@ -836,6 +836,21 @@ bool nc_xc_security_sector(NcKernel *k, uint8_t *d, uint32_t n);
 /* Where the hard disk's partitions live on the host (PartitionN under it). */
 void nc_io_set_hdd_root(const char *path);
 const char *nc_io_hdd_root(void);
+/* The folder partition part's own (PartitionN) and its raw head
+ * (raw-partitionN.bin) are in: that one, or the memory's for the cache
+ * drives' (core/memfs.h). */
+const char *nc_io_part_root(int part);
+/* The app's, with no title running: a session of the hard disk's folder hdd
+ * begins, its cache drives as the last one left them (clear: empty). A
+ * title's relaunch, or a restart, goes on with them as they are. */
+void nc_io_cache_drives_begin(const char *hdd, bool clear);
+/* ... and is over: kept for the next one, on a thread of its own. */
+void nc_io_cache_drives_end(void);
+/* That done, ms at most (true: nothing is being kept) */
+bool nc_io_cache_drives_wait(int ms);
+/* A savestate brought its own (state/cache.c): this session's drives aren't
+ * the console's to keep. */
+void nc_io_cache_drives_state(void);
 #ifdef XBASED_UWP
 /* the raw sectors' files (<hdd>/raw-partitionN.bin), kept open for the run,
  * closed: before something else rewrites or removes them (a state's) */

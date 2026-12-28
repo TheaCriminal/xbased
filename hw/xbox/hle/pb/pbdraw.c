@@ -285,6 +285,8 @@ static struct {
     bool rt_named;                      /* SET_SURFACE_COLOR_OFFSET since the last look: the
                                            title named its colour target (obj_owns) */
     uint32_t rt, ds;                    /* the bound targets' object ids */
+    bool clip_empty;                    /* the surface clip has no width or no height: nothing is
+                                           drawn or cleared (sync_rt) */
     bool rt_xa;                         /* the colour one bound without alpha, its object with
                                            (HleCmdDraw.rt_xa) */
     uint32_t za_rt, za_ds;              /* a colour target holding depth buffer za_ds's words
@@ -452,6 +454,7 @@ static void coh_adopt(void);
 static bool coh_mem_newer(PbObj *o);
 static bool coh_take_mem(PbObj *o);
 static bool coh_take_rows(PbObj *o, uint32_t max);
+static void coh_pages_moved(const PbObj *from, const PbObj *to);
 static void coh_take(PbObj *o, uint32_t len);
 static void coh_pend_wait(uint32_t pa, uint32_t len);
 static void coh_pend_wait_inplace(uint32_t pa, uint32_t len);
@@ -1284,11 +1287,6 @@ static void obj_edges_set(PbObj *o)
     span_edges_set(o->d.pa, o->d.pitch * o->d.h, o->edge_hash);
 }
 
-static bool obj_written(const PbObj *o)
-{
-    return span_written(o->d.pa, o->d.pitch * o->d.h, o->edge_hash);
-}
-
 /* A texture was defined from [pa, pa + len): the memory holds the title's
  * data there, newer than the images of the colour targets over it drawn
  * before (memory D3D reused). Those images are superseded until drawn
@@ -1498,32 +1496,42 @@ static void rt_upload(PbObj *o, uint32_t id, bool used)
     rt_upload_rows(o, id, used, 0, o->d.h);
 }
 
-/* The rows [*y0, *y1) of target o's memory the CPU wrote since its image
- * last took it, by span_written's rules (the pages wholly inside it by their
- * dirty bits, its first and last by its own bytes there), read before
- * obj_written takes the bits; false: none that way. */
-static bool obj_dirty_rows(const PbObj *o, uint32_t *y0, uint32_t *y1)
+/* The rows of target o's memory the CPU wrote since its image last took it,
+ * by span_written's rules (the pages wholly inside it by their dirty bits,
+ * its first and last by its own bytes there); false: none. take: those
+ * pages' dirty bits go with them, each page's only where it was seen
+ * written. Taken from all of it after the look, the bit of a page the CPU
+ * wrote between the two went unseen, its rows not in the image; the only
+ * one, all of the memory went into it, older than what the GPU had drawn.
+ * Tomb Raider: Legend writes data of its own below a back buffer's picture
+ * all the time: every few seconds one of its writes fell there, and the
+ * picture of three frames before was on screen for one, the new one's glow
+ * over it (white flashes). */
+static bool obj_cpu_rows(const PbObj *o, HleRowRuns *r, bool take)
 {
     const uint32_t lo = o->d.pa, hi = lo + o->d.pitch * o->d.h, p0 = lo & ~4095u, pl = (hi - 1) & ~4095u;
-    uint32_t a = UINT32_MAX, b = 0;
+    uint32_t seen = 0;                          /* the bytes of the inner pages seen written up to p */
+    *r = (HleRowRuns){ .pitch = o->d.pitch, .h = o->d.h };
     for (uint32_t p = p0;; p += 4096) {
         const uint32_t s0 = MAX(lo, p), s1 = MIN(hi, p + 4096);
-        const bool d = p == p0 ? edge_dirty(p) && span_hash(s0, s1 - s0) != o->edge_hash[0] :
-                       p == pl ? edge_dirty(p) && span_hash(s0, s1 - s0) != o->edge_hash[1] : edge_dirty(p);
+        const bool edge = p == p0 || p == pl;
+        const bool d = edge_dirty(p) && (!edge || span_hash(s0, s1 - s0) != o->edge_hash[p != p0]);
+        if (d && !edge) {
+            seen += 4096;
+        } else if (seen) {
+            if (take) {
+                (void)hle_mem_written(p - seen, seen);
+            }
+            seen = 0;
+        }
         if (d) {
-            a = MIN(a, s0);
-            b = MAX(b, s1);
+            hle_row_runs_add(r, s0 - lo, s1 - lo);
         }
         if (p == pl) {
             break;
         }
     }
-    if (a >= b) {
-        return false;
-    }
-    *y0 = (a - lo) / o->d.pitch;
-    *y1 = MIN(o->d.h, (b - lo + o->d.pitch - 1) / o->d.pitch);
-    return *y1 > *y0;
+    return r->n != 0;
 }
 
 /* The CPU wrote render target id's memory since it was last looked at (a
@@ -1547,23 +1555,20 @@ static bool rt_cpu_upload(uint32_t id, bool used)
      * in the rows below the 448 it draws of each 640 x 480 back buffer and
      * writes there every frame; the whole memory uploaded over the frame
      * just drawn showed an old one for a frame (flashes while playing) */
-    uint32_t y0 = 0, y1 = o->d.h;
-    const bool rows = obj_dirty_rows(o, &y0, &y1);
-    if (!obj_written(o)) {
+    HleRowRuns r;
+    if (!obj_cpu_rows(o, &r, true)) {
         return false;
     }
-    if (rows) {
-        /* rows the GPU drew in this frame, written over memory without them
-         * (a pass between the GPU's: emit) */
-        if (used && o->gpu_drawn > g_pd.show_wseq && y0 < land_rows(o)) {
-            o->cpu_mid = g_pd.wseq;
-        }
-        rt_upload_rows(o, id, used, y0, y1);
-    } else {
-        rt_upload(o, id, used);
+    /* rows the GPU drew in this frame, written over memory without them
+     * (a pass between the GPU's: emit) */
+    if (used && o->gpu_drawn > g_pd.show_wseq && r.run[0].y0 < land_rows(o)) {
+        o->cpu_mid = g_pd.wseq;
+    }
+    for (unsigned i = 0; i < r.n; i++) {
+        rt_upload_rows(o, id, used, r.run[i].y0, r.run[i].y1);
     }
     movie_pic(&o->pic);
-    o->pic_rows = y1 - y0;
+    o->pic_rows = r.run[r.n - 1].y1 - r.run[0].y0;
     return true;
 }
 
@@ -2153,6 +2158,14 @@ static void sync_rt(void)
     uint32_t cw = R(NV097_SET_SURFACE_CLIP_HORIZONTAL) >> 16, cx = R(NV097_SET_SURFACE_CLIP_HORIZONTAL) & 0xFFFF;
     uint32_t ch = R(NV097_SET_SURFACE_CLIP_VERTICAL) >> 16, cy = R(NV097_SET_SURFACE_CLIP_VERTICAL) & 0xFFFF;
     uint32_t w = cx + cw, h = cy + ch;
+    /* A clip of no width or no height has no pixel in it (its end is x + width,
+     * not the last pixel's). Psychonauts fades a tree in by drawing it into a
+     * target of its own through a viewport as large as the tree on screen,
+     * filled with nothing first: 0 wide where the tree just left the left
+     * edge. There is no size to bind that target with (w is 0), and the fill
+     * went to the target and the viewport of the draw before: the whole scene
+     * black for a frame, or a black square over the last tree drawn. */
+    g_pd.clip_empty = !cw || !ch;
     /* antialiasing (SET_SURFACE_FORMAT 15:12: 1 center-corner 2x horizontal, 2
      * square-offset 2x2): the clip is in logical pixels, the surface (pitch,
      * image) twice as wide / high; positions scale by it on the NV2A */
@@ -2473,6 +2486,9 @@ static float zfloat_clear(uint32_t v, bool z24)
 static void clear(uint32_t flags)
 {
     sync_rt();
+    if (g_pd.clip_empty) {
+        return;
+    }
     if (flags & 3) {
         zwrite_due(g_pd.ds_obj);
     }
@@ -4152,6 +4168,7 @@ static void owners_release(void)
         PbObj *last = &g_pd.objs[--g_pd.nobjs];
         if (c != last) {
             *c = *last;
+            coh_pages_moved(last, c);
             g_pd.rt_obj = g_pd.rt_obj == last ? c : g_pd.rt_obj;
             g_pd.ds_obj = g_pd.ds_obj == last ? c : g_pd.ds_obj;
         }
@@ -4422,6 +4439,7 @@ static uint32_t hash32(const void *p, size_t n)
 enum {
     SK_EMIT_ARENA,
     SK_EMIT_NO_PROGRAM,
+    SK_EMIT_CLIP_EMPTY,
     SK_DRAW_IMM_ARENA,
     SK_DRAW_INLINE_ARENA,
     SK_DRAW_ARRAYS_SPAN,
@@ -4434,6 +4452,7 @@ enum {
 static const char *const k_skip_name[SK_N] = {
     "emit_arena",
     "emit_no_program",
+    "emit_clip_empty",
     "draw_imm_arena",
     "draw_inline_arena",
     "draw_arrays_span",
@@ -4807,7 +4826,8 @@ static uint32_t target_part(uint32_t pa, uint32_t code, const HleFmtInfo *fi, ui
      * frames the CPU writes into a 640 x 480 texture inside the memory of a
      * 640 x 576 back buffer it drew before: the part was copied once, and
      * the movie stayed on its first frame while it played (#197). */
-    const bool cpu = src && (coh_mem_newer(src) || obj_written(src));
+    HleRowRuns cr;
+    const bool cpu = src && (coh_mem_newer(src) || obj_cpu_rows(src, &cr, false));
     /* The texture's own target there drawn after the source, all of the
      * part in it and its memory not the newer (the coherence's counts): its
      * image is what the memory holds, whatever moved under the older one
@@ -5570,10 +5590,10 @@ static unsigned writeback_range(uint32_t pa, uint32_t end, bool gpu_newer, const
             n += l != 0;
             continue;
         }
-        if (gpu_newer && obj_written(next)) {
-            /* memory is newer: it stays, and the check's clear is undone
-             * (rt_cpu_sync uploads it before the GPU next uses the image) */
-            hle_mem_mark_written(next->d.pa, len);
+        HleRowRuns cr;
+        if (gpu_newer && obj_cpu_rows(next, &cr, false)) {
+            /* memory is newer: it stays (rt_cpu_sync uploads those rows
+             * before the GPU next uses the image) */
             kept++;
             continue;
         }
@@ -7063,6 +7083,14 @@ static void emit(HleCmdDraw *d)
             }
         }
     }
+    if (g_pd.clip_empty) {
+        if (!ff) {                      /* (the fog its vertices leave: fogc_after) */
+            d->vsh = prog;
+            fogc_emit(d);
+        }
+        skip(SK_EMIT_CLIP_EMPTY);
+        return;
+    }
     const bool covered = ff || ((g_pd.blk_cur || !cur) &&
                                 (lo > hi || (g_pd.blk_lo <= g_pd.blk_hi && g_pd.blk_lo <= lo && g_pd.blk_hi >= hi)));
     /* a draw whose constants and current attributes are the last one's, in
@@ -7640,6 +7668,7 @@ static void draw_arrays(void)
         }
         end[b] = MAX(end[b], pa - base[b] + attr_bytes(fmt));
         d.attr[a] = (fmt & 0xFF) | b << 8 | (pa - base[b]) << 16;
+        d.mesh = a ? d.mesh : pa;
     }
     /* Few indices over a long run of vertices: the vertices they name
      * gathered, not the run. World Racing draws its scenery as triangle
@@ -8077,7 +8106,9 @@ static void draw_prim(void)
         }
         return;
     }
-    rt_first_land(false);
+    if (!g_pd.clip_empty) {
+        rt_first_land(false);
+    }
     hle_draw_arena_hold(true);
     uint32_t n = 0, vsize = 0;
     if (g_pd.nimm) {
@@ -8735,6 +8766,17 @@ static void coh_pages_swap(CohPages *a, CohPages *b)
     const CohPages t = *a;
     *a = *b;
     *b = t;
+}
+
+/* An object moved to another slot (owners_release): its snapshot's pages'
+ * counts go with it. Left behind, the snapshot, still valid, was compared
+ * with those of the object that had the slot before: other memory's, of
+ * another length, or none at all when that was a cube's or mipmaps' own
+ * image, which never has any. Project Gotham Racing 2 fills the table and
+ * ended with an access violation as a race loaded (#908). */
+static void coh_pages_moved(const PbObj *from, const PbObj *to)
+{
+    coh_pages_swap(&g_obj_pages[from - g_pd.objs], &g_obj_pages[to - g_pd.objs]);
 }
 
 /* The landings done (coh_landed), taken in: their targets' memory matched

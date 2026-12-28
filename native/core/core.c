@@ -8,6 +8,7 @@ void (*nc_crash_hook)(void);
 #include "native/dev/dev.h"
 #include "native/dev/usb.h"
 #include "native/hle/hle_native.h"
+#include "native/core/memfs.h"
 #include "native/core/mmio.h"
 #include "native/core/mods.h"
 #include "native/core/xcheat.h"
@@ -456,6 +457,7 @@ bool nc_core_boot(NcCore *c, int disc_fd)
     /* the disc into memory (#696): here, once the title's GPU is up, the
      * app's progress on the screen meanwhile */
     nc_disc_load_ram(&c->disc);
+    nc_disc_keep(&c->disc);
     return true;
 }
 
@@ -897,6 +899,9 @@ void nc_core_end(NcCore *c, bool relaunch)
     nc_dev_end();
     nc_core_end_step = "the kernel's reset";
     nc_kernel_end(&c->kernel);
+    if (c->xbe.fd > 0) {
+        nc_fs_close(c->xbe.fd);     /* (a hard disk program's file) */
+    }
     nc_core_end_step = "the core's reset";
     if (!relaunch) {
         nc_kernel_handoff_drop();

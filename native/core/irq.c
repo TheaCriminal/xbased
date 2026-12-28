@@ -82,6 +82,31 @@ unsigned nc_speed(void)
     return __atomic_load_n(&g_speed, __ATOMIC_ACQUIRE);
 }
 
+static int g_speed_fine;
+
+void nc_speed_fine_set(int ppm)
+{
+    __atomic_store_n(&g_speed_fine, ppm < -50000 ? -50000 : ppm > 50000 ? 50000 : ppm, __ATOMIC_RELEASE);
+}
+
+int nc_speed_fine(void)
+{
+    return __atomic_load_n(&g_speed_fine, __ATOMIC_ACQUIRE);
+}
+
+uint64_t nc_speed_q32(void)
+{
+    const uint64_t own = nc_speed() * NC_SPEED_OWN;
+    const int ppm = nc_speed_fine();
+    return ppm ? own * (uint64_t)(1000000 + ppm) / 1000000u : own;
+}
+
+uint64_t nc_speed_host(uint64_t t)
+{
+    const int ppm = nc_speed_fine();
+    return (ppm ? t * 1000000u / (uint64_t)(1000000 + ppm) : t) / nc_speed();
+}
+
 uint64_t nc_irq_now_ns(void)
 {
     return mono_ns();

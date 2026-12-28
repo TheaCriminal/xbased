@@ -450,25 +450,15 @@ static int rm_inside(const char *dir)
     return n;
 }
 
-int cfg_clear_game_cache(const char *hdd)
+int cfg_old_game_cache(const char *hdd)
 {
-    char root[1100];
-    if (hdd && hdd[0]) {
-        snprintf(root, sizeof(root), "%s", hdd);
-    } else {
-        snprintf(root, sizeof(root), "%shdd", cfg_data_dir());
-    }
-    struct stat st;
-    if (stat(root, &st) != 0 || !S_ISDIR(st.st_mode)) {
-        return -1;
-    }
     int n = 0;
     for (int p = 3; p <= 5; p++) {
         char path[1200];
-        snprintf(path, sizeof(path), "%s/Partition%d", root, p);
+        snprintf(path, sizeof(path), "%s/Partition%d", hdd, p);
         n += rm_inside(path);
-        /* its FATX head: zeros read back, the title formats it anew */
-        snprintf(path, sizeof(path), "%s/raw-partition%d.bin", root, p);
+        rmdir(path);
+        snprintf(path, sizeof(path), "%s/raw-partition%d.bin", hdd, p);
         if (remove(path) == 0) {
             n++;
         }

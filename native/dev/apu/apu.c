@@ -292,6 +292,18 @@ static void apu_mmio_write(void *opaque, uint32_t off, uint64_t value, unsigned 
 /* One GP frame (32 samples) of real time; the EP boundary takes the rest of
  * EP_FRAME_US so eight frames stay exactly one EP frame. */
 #define GP_FRAME_US (EP_FRAME_US / 8)
+
+/* us of a frame's time as long as the host has it at the console's speed;
+ * what a whole microsecond leaves over goes to the next one's (the frame
+ * thread's) */
+static int host_us(int us)
+{
+    static uint64_t s_left;     /* ns */
+    const uint64_t ns = nc_speed_host((uint64_t)us * 1000) + s_left;
+    s_left = ns % 1000;
+    return (int)(ns / 1000);
+}
+
 /* A VOICE_OFF's notification waits at most 64 frames (vp.c voice_off). */
 #define OFF_WAIT_US (64 * GP_FRAME_US)
 
@@ -322,7 +334,7 @@ static void throttle(MCPXAPUState *d)
         if (d->pace_gp && d->monitor.fifo_capacity_bytes > 0) {
             int64_t t0 = apu_host_us();
             sleep_until(d, d->next_frame_time_us);
-            d->next_frame_time_us += GP_FRAME_US / (int)nc_speed();
+            d->next_frame_time_us += host_us(GP_FRAME_US);
             d->sleep_acc_us += apu_host_us() - t0;
         }
         return;
@@ -366,7 +378,7 @@ static void throttle(MCPXAPUState *d)
             d->next_frame_time_us = now_us;
         }
         sleep_until(d, d->next_frame_time_us);
-        d->next_frame_time_us += (EP_FRAME_US - 7 * GP_FRAME_US) / (int)nc_speed();
+        d->next_frame_time_us += host_us(EP_FRAME_US - 7 * GP_FRAME_US);
         d->pace_gp = true;
 
         /* Nudge frame timing based on queue level to avoid drifting

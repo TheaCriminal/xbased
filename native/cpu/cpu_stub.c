@@ -191,7 +191,7 @@ uint64_t nc_cpu_guest_tsc(NcCpu *cpu, uint64_t at)
     return at - cpu->cycle_offset;
 }
 
-void nc_cpu_tsc_rate(NcCpu *cpu, unsigned n)
+void nc_cpu_tsc_rate(NcCpu *cpu, uint64_t rate)
 {
 }
 

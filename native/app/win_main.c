@@ -42,6 +42,7 @@
 #include "native/app/win_aslr.h"
 #include "native/core/nbd_image.h"
 #include "native/core/gdox_image.h"
+#include "native/core/memfs.h"
 #include "native/core/ram_image.h"
 #include "native/net/net.h"
 #include "native/core/fold_image.h"
@@ -418,13 +419,36 @@ static void game_options(const char *disc)
     }
 }
 
+/* The folders versions before 1.4.10 had the cache drives in (hundreds of
+ * megabytes), gone: they're in memory now, and what's kept in one file. */
+static int SDLCALL old_cache(void *hdd)
+{
+    const int n = cfg_old_game_cache(hdd);
+    if (n > 0) {
+        nc_log("xbased-app", "the cache drives' old files on the disk removed: %d", n);
+    }
+    SDL_free(hdd);
+    return 0;
+}
+
 static void make_hdd(const char *root)
 {
     char p[1024];
     mkdir(root, 0775);
-    for (int i = 0; i <= 5; i++) {
+    for (int i = 0; i <= 2; i++) {
         snprintf(p, sizeof(p), "%s/Partition%d", root, i);
         mkdir(p, 0775);
+    }
+    static bool s_old;
+    if (!s_old && nc_mem_path(nc_io_part_root(3))) {
+        s_old = true;
+        char *hdd = SDL_strdup(root);
+        SDL_Thread *t = hdd ? SDL_CreateThread(old_cache, "old cache", hdd) : NULL;
+        if (t) {
+            SDL_DetachThread(t);
+        } else {
+            SDL_free(hdd);
+        }
     }
 }
 
@@ -515,6 +539,32 @@ static void gpu_early_wait(void)
 
 static bool g_again;    /* xbased starts again as it closes (gpu_lost_exit) */
 
+/* What the last game left on its cache drives, on the disk before the
+ * process ends: once for a title that comes back to it (Halo's 700 MB, a
+ * second or two; ten times that on a slow drive), next to nothing after. The
+ * window goes first, and the wait has a limit: without the rest of it the
+ * game copies its files again next time. Another xbased started meanwhile
+ * isn't kept waiting. */
+static void drives_wait(void)
+{
+#ifdef XBASED_SOLE_APP
+    const uint64_t most = 5000;
+#else
+    const uint64_t most = 30000;
+#endif
+    const uint64_t t0 = SDL_GetTicks();
+    bool shown = SDL_IsMainThread();
+    while (!nc_io_cache_drives_wait(100) && SDL_GetTicks() - t0 < most && !xs_raise_asked()) {
+        int n = 0;
+        SDL_Window **w = shown ? SDL_GetWindows(&n) : NULL;
+        for (int i = 0; w && i < n; i++) {
+            SDL_HideWindow(w[i]);
+        }
+        SDL_free(w);
+        shown = false;
+    }
+}
+
 /* xbased closes: the shaders built since their last write written, then
  * the process ends at once. On Windows ExitProcess would first run every
  * DLL's detach (the GPU driver's, the gamepads', the audio's) with the
@@ -528,6 +578,9 @@ static _Noreturn void app_exit(int code)
 #endif
     nc_hle_save_caches();
     nc_io_closes_wait(3000);    /* the last game's files, on the disk */
+    if (!code && !g_again) {
+        drives_wait();
+    }
 #ifdef XBASED_UWP
     dash_save_wait();       /* the settings the in-game menu saved: written */
 #endif
@@ -3469,6 +3522,9 @@ static void run_end(void)
                           : g_next.kind == NEXT_DASH ? "back to the dashboard" : "xbased closes");
     pthread_join(g_core_thread, NULL);
     nc_core_end(&g_core, relaunch);
+    if (g_next.kind != NEXT_AGAIN) {
+        nc_io_cache_drives_end();
+    }
     nc_present_run_end();   /* no frame of its to wait for: the overlay's changes shown as they come */
     end_watch_arm(false);
     g_session_paused_ms += paused_total();
@@ -3675,17 +3731,17 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
     hdd_dir(hdd, sizeof(hdd));
     make_hdd(hdd);
     {
-        /* cache.clear=1: the cache partitions emptied before each game, as
-         * a console's cache cleared (the game's files from the disc again,
-         * not an older copy; #308). Not on the title's own relaunch: the
-         * game is the same one, and what it copied to its cache before it
-         * is what it reads after (Splinter Cell Chaos Theory's 33 mission
-         * files copied after the briefing, its mission hung without them,
-         * #675) */
+        /* The cache partitions as the last session left them, or empty with
+         * cache.clear=1, and at a restart too then (the game's files from
+         * the disc again, not an older copy; #308). Not on the title's own
+         * relaunch: the game is the same one, and what it copied to its
+         * cache before it is what it reads after (Splinter Cell Chaos
+         * Theory's 33 mission files copied after the briefing, its mission
+         * hung without them, #675) */
         const char *cc = opt_value("cache.clear");
-        if (cc && strcmp(cc, "0") && !opt_flag("relaunch") && !anim) {
-            const int n = cfg_clear_game_cache(hdd);
-            nc_log("xbased-app", "game cache (partitions 3 to 5) cleared: %d file(s) removed", n < 0 ? 0 : n);
+        const bool clear = cc && strcmp(cc, "0");
+        if (!again || (clear && !opt_flag("relaunch") && !anim)) {
+            nc_io_cache_drives_begin(hdd, clear);
         }
     }
     if (!anim) {

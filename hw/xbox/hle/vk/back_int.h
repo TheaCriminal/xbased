@@ -216,6 +216,9 @@ void hle_draw_slot(unsigned slot);
 /* The command buffer's pipeline / dynamic state is no longer what the draws
  * recorded: a new command buffer, or another pipeline bound into it. */
 void hle_draw_state_lost(void);
+/* A pass begins: its first draw records its depth and stencil tests
+ * whatever the last one's were (HLE_QUIRK_DEPTH_AFTER_PASS). */
+void hle_draw_depth_lost(void);
 /* A clear inside a pass (vkCmdClearAttachments): set 0 bound again for the
  * next draw. MoltenVK 1.4.1 and 1.4.2 lose it there (their issue 2872). */
 void hle_draw_set0_lost(void);

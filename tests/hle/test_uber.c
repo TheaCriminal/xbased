@@ -39,24 +39,40 @@ static uint32_t cfg[HLE_UBER_WORDS];
 
 static void test_text(void)
 {
-    size_t n = hle_uber_vs_glsl(buf, sizeof(buf), 2, false);
+    size_t n = hle_uber_vs_glsl(buf, sizeof(buf), 2, 0);
     HT_CHECK(n > 0 && n == strlen(buf));
     HT_CHECK(strstr(buf, "layout(set = 2, binding = 0, std140) uniform UberCfg { uvec4 u[") != NULL);
     HT_CHECK(strstr(buf, "int(ix % 192u)") != NULL && strstr(buf, "vFog = fogw ? oFog.x") != NULL);
     dump("uber.vert");
     /* the arrays read by the stage itself: no inputs, the push block's words */
-    n = hle_uber_vs_glsl(buf, sizeof(buf), 2, true);
+    n = hle_uber_vs_glsl(buf, sizeof(buf), 2, 2);
     HT_CHECK(n > 0 && n == strlen(buf));
     HT_CHECK(strstr(buf, "in vec4 vin") == NULL && strstr(buf, "uvec4 mvp[4];") != NULL);
     HT_CHECK(strstr(buf, "uintBitsToFloat(pc.mvp[2]).y") != NULL && strstr(buf, "uint p = pc.mvp[b >> 2]") != NULL);
     dump("uber_pull.vert");
+    /* an array's word of the push block: 10 to 15, then 1 to 5, the fog's six values then one */
+    HT_CHECK(strstr(buf, "b = a < 6u ? 10u + a : a - 5u;") != NULL);
+    HT_CHECK(strstr(buf, "int m = (fl & 32u) != 0u ? 0 : gl_VertexIndex % 6;") != NULL && HLE_UBER_V_MANY == 32);
+    uint32_t places = 0;
+    for (unsigned a = 0; a < HLE_UBER_PULL_MANY; a++) {
+        places |= 1u << hle_uber_place(a);
+        HT_EQ_U32(hle_uber_place(a), a < 6 ? 10 + a : a - 5);
+    }
+    HT_EQ_U32(places, 0xFC3E);
+    /* a stride's code, as the text reads it back */
+    HT_CHECK(strstr(buf, "st < 65u ? st * 4u : st < 97u ? st * 4u - 258u : st * 2u - 193u") != NULL);
+    for (uint32_t b = 0; b < 520; b++) {
+        const int c = hle_uber_stride(b);
+        HT_EQ_INT(c >= 0, !(b & 3) ? b <= 256 : !(b & 1) ? b <= 126 : b <= 61);
+        HT_CHECK(c < 128 && (c < 0 || (uint32_t)(c < 65 ? c * 4 : c < 97 ? c * 4 - 258 : c * 2 - 193) == b));
+    }
     /* the depths upside down where the draw's word has it (ff.h HLE_ZCLIP_INV_GLSL) */
     HT_CHECK(strstr(buf, "pc.mvp[1]") == NULL);
     g_hle_glsl_zinv = true;
-    HT_CHECK(hle_uber_vs_glsl(buf, sizeof(buf), 2, true) > 0);
+    HT_CHECK(hle_uber_vs_glsl(buf, sizeof(buf), 2, 2) > 0);
     HT_CHECK(strstr(buf, "if (uintBitsToFloat(pc.mvp[1]).w != 0.0)") != NULL);
     dump("uber_pull_zinv.vert");
-    HT_CHECK(hle_uber_vs_glsl(buf, sizeof(buf), 2, false) > 0);
+    HT_CHECK(hle_uber_vs_glsl(buf, sizeof(buf), 2, 0) > 0);
     HT_CHECK(strstr(buf, "zC = (1.0 - zN) * w;") != NULL);
     dump("uber_zinv.vert");
     g_hle_glsl_zinv = false;
@@ -98,12 +114,12 @@ static void test_ff(void)
     HT_CHECK(!hle_uber_ff_ok(&vk, &k_prog[0][0], NSLOTS));
     HT_CHECK(!hle_uber_ff(&k_prog[0][0], NSLOTS, cfg));
     /* its text: ffhw.c's arithmetic from the key's bytes (D3D's spot, pow for the specular) */
-    const size_t n = hle_uber_vs_glsl(buf, sizeof(buf), 2, false);
+    const size_t n = hle_uber_vs_glsl(buf, sizeof(buf), 2, 0);
     HT_CHECK(n > 0);
     HT_CHECK(strstr(buf, "uint kb(uint i)") != NULL);
     HT_CHECK(strstr(buf, "rho <= cphi") != NULL);
     HT_CHECK(strstr(buf, "pow(nh, c[CPAR].x)") != NULL);
-    HT_EQ_INT(hle_uber_vs_glsl(buf, 64, 2, false), 0);
+    HT_EQ_INT(hle_uber_vs_glsl(buf, 64, 2, 0), 0);
 }
 
 static void test_prog(void)

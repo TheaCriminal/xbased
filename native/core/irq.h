@@ -82,6 +82,16 @@ bool nc_irq_take_work(void);
  * as they go, the guest's clocks change at the guest CPU's next kernel entry. */
 void nc_speed_set(unsigned n);
 unsigned nc_speed(void);
+/* The fine part of it, beside a display a little faster or slower than the
+ * console's own refresh rate (nv2a.c keep_time): in millionths over the
+ * console's speed (0: its own). The whole console goes by it, as above. */
+void nc_speed_fine_set(int ppm);
+int nc_speed_fine(void);
+/* The two as one, Q32, and a time of the console's as long as the host has it
+ * at them. */
+#define NC_SPEED_OWN (1ull << 32)
+uint64_t nc_speed_q32(void);
+uint64_t nc_speed_host(uint64_t t);
 /* The emulation paused or resumed (the front end's pause). The
  * guest's CPU stops at its next kernel entry (nc_kernel_pause_point); a
  * device thread that runs on its own checks nc_paused and waits in

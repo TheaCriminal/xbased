@@ -59,10 +59,15 @@ uint64_t nc_dev_nv2a_mode_period(void);
 /* The presenter gives the display a picture for each refresh, and the vsyncs
  * it sees them go on at (hle_host_display_sync) */
 void nc_dev_nv2a_display_filled(bool on);
+/* The display refreshes as pictures come (G-Sync, FreeSync), as its vsyncs
+ * had it when it was last not given one for each */
+bool nc_dev_nv2a_display_variable(void);
 #endif
 /* When the last vblank came (host monotonic ns), and one's period */
 uint64_t nc_dev_nv2a_last_vblank(void);
 uint64_t nc_dev_nv2a_vblank_period(void);
+/* How near whole refreshes a pace must be for its vblanks to keep to them */
+uint64_t nc_dev_nv2a_lock_near(uint64_t every);
 /* The frame rate lifted: the vblanks come by the game's flips, or by its
  * limit, not by that period */
 bool nc_dev_nv2a_uncapped(void);
@@ -87,6 +92,10 @@ bool nc_dev_nv2a_vblank_timed(void);
 void nc_dev_nv2a_display_pickup(uint64_t ns);
 /* ... and it picked up one that came then */
 void nc_dev_nv2a_display_came(uint64_t ns);
+#ifdef __ANDROID__
+/* The compositor takes what there is so long after each vsync */
+void nc_dev_nv2a_display_takes(int64_t after_ns);
+#endif
 /* The panel's next vsync after `after` (host monotonic ns); 0 if not known. */
 uint64_t nc_dev_nv2a_next_vsync(uint64_t after);
 /* Register files for the remaining windows (0xFE000000-0xFFFFFFFF). */

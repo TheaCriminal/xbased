@@ -117,9 +117,15 @@ if [ "$PLAT" = win ]; then
   # CCI images (whole, split, damaged) through the reader
   build cci_test -g "${ASAN[@]}" -D_GNU_SOURCE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00     -I. -Inative/compat/win/include -include nc_win_posix.h tests/native/disc/cci_test.c tests/native/stubs.c native/core/cci_image.c native/core/xdvdfs.c     native/compat/win/win.c -lws2_32 -liphlpapi -lwinmm -lbcrypt -lsynchronization -lpthread
 else
-  build xdvdfs_test -g "${ASAN[@]}" -D_GNU_SOURCE -I. -Inative/compat/linux/include     tests/native/disc/xdvdfs_test.c tests/native/stubs.c native/core/xdvdfs.c native/core/cci_image.c
+  build xdvdfs_test -g "${ASAN[@]}" -D_GNU_SOURCE -I. -Inative/compat/linux/include     tests/native/disc/xdvdfs_test.c tests/native/stubs.c native/core/xdvdfs.c native/core/cci_image.c -lpthread
   build fold_test -g "${ASAN[@]}" -D_GNU_SOURCE -I. -Inative/compat/linux/include     tests/native/disc/fold_test.c tests/native/stubs.c native/core/fold_image.c native/core/xdvdfs.c native/core/cci_image.c -lpthread
   build cci_test -g "${ASAN[@]}" -D_GNU_SOURCE -I. -Inative/compat/linux/include     tests/native/disc/cci_test.c tests/native/stubs.c native/core/cci_image.c native/core/xdvdfs.c -lpthread
+fi
+# the disc's reads kept in memory, by several threads, from a slow disc or a broken one
+if [ "$PLAT" = win ]; then
+  build disc_cache_test -g "${ASAN[@]}" -D_GNU_SOURCE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 -I. -Inative/compat/win/include -include nc_win_posix.h tests/native/disc/disc_cache_test.c native/core/disc_cache.c native/compat/win/win.c -lws2_32 -liphlpapi -lwinmm -lbcrypt -lsynchronization -lpthread
+else
+  build disc_cache_test -g "${ASAN[@]}" -D_GNU_SOURCE -I. -Inative/compat/linux/include tests/native/disc/disc_cache_test.c native/core/disc_cache.c -lpthread
 fi
 # the sound's voices, sample by sample: loops, ends, streams, a start from a position
 if [ "$PLAT" = win ]; then
@@ -145,16 +151,24 @@ if [ "$PLAT" = win ]; then
 else
   build save_sig_test -g "${ASAN[@]}" -D_GNU_SOURCE -I. -Inative/compat/linux/include tests/native/kernel/save_sig_test.c native/kernel/save_sig.c native/kernel/xc_crypto.c
 fi
-# the kernel's files and devices with no title (paths, partitions, handles, a state's open files),
+# the files kept in memory (the cache drives'), against plain copies of them
+if [ "$PLAT" = win ]; then
+  build memfs_test -g "${ASAN[@]}" -D_GNU_SOURCE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 -I. "-I$DEPS/xxhash" -Inative/compat/win/include -include nc_win_posix.h tests/native/core/memfs_test.c native/core/memfs.c native/compat/win/win.c -lws2_32 -liphlpapi -lwinmm -lbcrypt -lsynchronization -lpthread
+else
+  build memfs_test -g "${ASAN[@]}" -D_GNU_SOURCE -I. "-I$DEPS/xxhash" -Inative/compat/linux/include tests/native/core/memfs_test.c native/core/memfs.c -lpthread
+fi
+# the kernel's files and devices with no title (paths, partitions, handles, a state's open files; and on a cache drive),
 # the savestate's cache-drive section read as a file from anywhere, and the mods' manifest and
 # their section of a state over a disc and a memory of the test's own
 if [ "$PLAT" = win ]; then
-  build io_test -g "${ASAN[@]}" -D_GNU_SOURCE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 -I. -Inative/compat/win/include -include nc_win_posix.h tests/native/kernel/io_test.c tests/native/stubs.c native/kernel/io.c native/kernel/ob.c native/kernel/pool.c native/core/xdvdfs.c native/core/cci_image.c native/state/state.c native/core/props.c native/compat/win/win.c -lz -lws2_32 -liphlpapi -lwinmm -lbcrypt -lsynchronization -lpthread
-  build cache_test -g "${ASAN[@]}" -D_GNU_SOURCE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 -I. "-I$DEPS/xxhash" -Inative/compat/win/include -include nc_win_posix.h tests/native/state/cache_test.c native/state/cache.c native/state/state.c native/compat/win/win.c -lz -lws2_32 -liphlpapi -lwinmm -lbcrypt -lsynchronization -lpthread
+  build io_test -g "${ASAN[@]}" -D_GNU_SOURCE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 -I. "-I$DEPS/xxhash" -Inative/compat/win/include -include nc_win_posix.h tests/native/kernel/io_test.c tests/native/stubs.c native/kernel/io.c native/kernel/ob.c native/kernel/pool.c native/core/xdvdfs.c native/core/cci_image.c native/core/memfs.c native/core/hostmem.c native/state/state.c native/core/props.c native/compat/win/win.c -lz -lws2_32 -liphlpapi -lwinmm -lbcrypt -lsynchronization -lpthread
+  build io_cache_test -DCACHE_DRIVE -g "${ASAN[@]}" -D_GNU_SOURCE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 -I. "-I$DEPS/xxhash" -Inative/compat/win/include -include nc_win_posix.h tests/native/kernel/io_test.c tests/native/stubs.c native/kernel/io.c native/kernel/ob.c native/kernel/pool.c native/core/xdvdfs.c native/core/cci_image.c native/core/memfs.c native/core/hostmem.c native/state/state.c native/core/props.c native/compat/win/win.c -lz -lws2_32 -liphlpapi -lwinmm -lbcrypt -lsynchronization -lpthread
+  build cache_test -g "${ASAN[@]}" -D_GNU_SOURCE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 -I. "-I$DEPS/xxhash" -Inative/compat/win/include -include nc_win_posix.h tests/native/state/cache_test.c native/state/cache.c native/state/state.c native/core/memfs.c native/core/hostmem.c native/compat/win/win.c -lz -lws2_32 -liphlpapi -lwinmm -lbcrypt -lsynchronization -lpthread
   build mods_test -g "${ASAN[@]}" -D_GNU_SOURCE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 -I. -Inative/compat/glib -Inative/compat/win/include -include nc_win_posix.h tests/native/core/mods_test.c native/core/mods.c native/core/cheats.c hw/xbox/hle/core/xbe.c native/state/state.c native/compat/win/win.c -lz -lws2_32 -liphlpapi -lwinmm -lbcrypt -lsynchronization -lpthread
 else
-  build io_test -g "${ASAN[@]}" -D_GNU_SOURCE -I. -Inative/compat/linux/include tests/native/kernel/io_test.c tests/native/stubs.c native/kernel/io.c native/kernel/ob.c native/kernel/pool.c native/core/xdvdfs.c native/core/cci_image.c native/state/state.c native/core/props.c native/compat/linux/linux.c -lz -lpthread
-  build cache_test -g "${ASAN[@]}" -D_GNU_SOURCE -I. "-I$DEPS/xxhash" -Inative/compat/linux/include tests/native/state/cache_test.c native/state/cache.c native/state/state.c -lz -lpthread
+  build io_test -g "${ASAN[@]}" -D_GNU_SOURCE -I. "-I$DEPS/xxhash" -Inative/compat/linux/include tests/native/kernel/io_test.c tests/native/stubs.c native/kernel/io.c native/kernel/ob.c native/kernel/pool.c native/core/xdvdfs.c native/core/cci_image.c native/core/memfs.c native/core/hostmem.c native/state/state.c native/core/props.c native/compat/linux/linux.c -lz -lpthread
+  build io_cache_test -DCACHE_DRIVE -g "${ASAN[@]}" -D_GNU_SOURCE -I. "-I$DEPS/xxhash" -Inative/compat/linux/include tests/native/kernel/io_test.c tests/native/stubs.c native/kernel/io.c native/kernel/ob.c native/kernel/pool.c native/core/xdvdfs.c native/core/cci_image.c native/core/memfs.c native/core/hostmem.c native/state/state.c native/core/props.c native/compat/linux/linux.c -lz -lpthread
+  build cache_test -g "${ASAN[@]}" -D_GNU_SOURCE -I. "-I$DEPS/xxhash" -Inative/compat/linux/include tests/native/state/cache_test.c native/state/cache.c native/state/state.c native/core/memfs.c native/core/hostmem.c -lz -lpthread
   build mods_test -g "${ASAN[@]}" -D_GNU_SOURCE -I. -Inative/compat/glib -Inative/compat/linux/include tests/native/core/mods_test.c native/core/mods.c native/core/cheats.c hw/xbox/hle/core/xbe.c native/state/state.c native/compat/linux/linux.c -lz -lpthread
 fi
 # the xemu importer's re-signing of saves laid out as games make them (needs the app's SDL)

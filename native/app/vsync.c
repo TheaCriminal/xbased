@@ -241,16 +241,37 @@ static void *vsync_thread(void *arg)
  * none; VK_KHR_present_wait, which gives them to Linux, few phones have. */
 #include <android/choreographer.h>
 #include <android/looper.h>
+#include <dlfcn.h>
+
+/* From Android 13 on it says too by when a picture has to be there for the
+ * compositor to take it (nc_dev_nv2a_display_takes) */
+static struct {
+    void (*post)(AChoreographer *c, void (*fn)(const void *vsync, void *data), void *data);
+    int64_t (*time)(const void *vsync);
+    int64_t (*deadline)(const void *vsync, size_t of);
+} g_timelines;
+
+static void on_frame(int64_t frame_ns, void *data);
+
+static void on_vsync(const void *vsync, void *data)
+{
+    const int64_t t = g_timelines.time(vsync);
+    nc_dev_nv2a_display_takes(g_timelines.deadline(vsync, 0) - t);
+    on_frame(t, data);
+}
 
 static void on_frame(int64_t frame_ns, void *data)
 {
+    AChoreographer *c = AChoreographer_getInstance();
     nc_dev_nv2a_display_vsync((uint64_t)frame_ns);
     if (nc_paused()) {
         /* the emulation paused: a look now and then, not each vsync */
-        AChoreographer_postFrameCallbackDelayed64(AChoreographer_getInstance(), on_frame, data, 200);
-        return;
+        AChoreographer_postFrameCallbackDelayed64(c, on_frame, data, 200);
+    } else if (g_timelines.post) {
+        g_timelines.post(c, on_vsync, data);
+    } else {
+        AChoreographer_postFrameCallback64(c, on_frame, data);
     }
-    AChoreographer_postFrameCallback64(AChoreographer_getInstance(), on_frame, data);
 }
 
 static void *vsync_thread(void *arg)
@@ -261,7 +282,12 @@ static void *vsync_thread(void *arg)
         nc_log("xbased-app", "vsync: no Choreographer; the vblank runs free");
         return NULL;
     }
-    nc_log("xbased-app", "vsync: the display's, from the Choreographer");
+    *(void **)&g_timelines.time = dlsym(RTLD_DEFAULT, "AChoreographerFrameCallbackData_getFrameTimeNanos");
+    *(void **)&g_timelines.deadline = dlsym(RTLD_DEFAULT, "AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos");
+    if (g_timelines.time && g_timelines.deadline) {
+        *(void **)&g_timelines.post = dlsym(RTLD_DEFAULT, "AChoreographer_postVsyncCallback");
+    }
+    nc_log("xbased-app", "vsync: the display's, from the Choreographer%s", g_timelines.post ? ", with its deadlines" : "");
     AChoreographer_postFrameCallback64(c, on_frame, NULL);
     for (;;) {
         ALooper_pollOnce(-1, NULL, NULL, NULL);

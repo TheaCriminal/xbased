@@ -594,6 +594,7 @@ static int vk_init_one(void)
     bool e_iu8k = has_ext(ext, ne, "VK_KHR_index_type_uint8");
     bool e_unu = has_ext(ext, ne, VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME);
     bool e_eds3 = has_ext(ext, ne, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
+    bool e_fsr = has_ext(ext, ne, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
     bool e_gpl = has_ext(ext, ne, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) &&
                  has_ext(ext, ne, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
     bool e_lr = has_ext(ext, ne, VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME) && !bans.inpass;
@@ -718,6 +719,9 @@ static int vk_init_one(void)
     VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT q_unu = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT };
     if (e_unu) chain(&tail, &q_unu);
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR q_fsr = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR };
+    if (e_fsr) chain(&tail, &q_fsr);
     if (e_gpl) chain(&tail, &q_gpl);
     if (e_lr) chain(&tail, &q_lr);
     if (e_fbl) chain(&tail, &q_fbl);
@@ -891,6 +895,8 @@ static int vk_init_one(void)
         vkGetPhysicalDeviceProperties2(v->phys, &pp);
         c->any_topology = p3.dynamicPrimitiveTopologyUnrestricted;
     }
+    /* (two by two at one sample: every device with it has that rate) */
+    c->coarse = v13 && e_fsr && q_fsr.pipelineFragmentShadingRate && !caps_off("coarse");
     c->descriptor_buffer = has_ext(ext, ne, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
     c->maint5 = has_ext(ext, ne, "VK_KHR_maintenance5");
     /* local read is dynamic rendering's: 1.3 devices only */
@@ -1049,6 +1055,10 @@ static int vk_init_one(void)
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT,
         .dynamicRenderingUnusedAttachments = VK_TRUE };
     if (c->unused_att) chain(&tail, &f_unu);
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR f_fsr = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR,
+        .pipelineFragmentShadingRate = VK_TRUE };
+    if (c->coarse) chain(&tail, &f_fsr);
     if (c->gpl) chain(&tail, &f_gpl);
     if (c->fbfetch) chain(&tail, &f_lr);
     if (c->fbloop) chain(&tail, &f_fbl);
@@ -1102,6 +1112,7 @@ static int vk_init_one(void)
     if (u_iu8) exts[nx++] = e_iu8k ? "VK_KHR_index_type_uint8" : "VK_EXT_index_type_uint8";
     if (c->eds3) exts[nx++] = VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME;
     if (c->unused_att) exts[nx++] = VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME;
+    if (c->coarse) exts[nx++] = VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME;
     if (c->gpl) {
         exts[nx++] = VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME;
         exts[nx++] = VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME;
@@ -1130,10 +1141,23 @@ static int vk_init_one(void)
         exts[nx++] = VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME;
     }
 #endif
-    float prio = 1.0f;
+    /* The presents have a queue of their own where there is another in the
+     * family. A driver may hold vkQueuePresentKHR, and the queue it is called
+     * on with it: NVIDIA's holds each until its place comes, now and then with
+     * its panel as installed, always with a "Max Frame Rate" or "Low Latency
+     * Mode" there. A GeForce GTX 1660 SUPER's took 6 to 11 ms each at 60 Hz,
+     * up to 677 ms of a second. On the one queue the render thread waited for
+     * that to send the game's next work, and games that had run at 60 fps went
+     * at 23 to 58 (#938). */
+#ifdef PRESENT_WAIT
+    const bool own_present = c->swapchain && qf[v->qfam].queueCount > 1 && !nc_devenv("XBASED_ONE_QUEUE");
+#else
+    const bool own_present = false;
+#endif
+    const float prio[2] = { 1.0f, 1.0f };
     VkDeviceQueueCreateInfo qci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-        .queueFamilyIndex = v->qfam, .queueCount = 1, .pQueuePriorities = &prio };
+        .queueFamilyIndex = v->qfam, .queueCount = own_present ? 2 : 1, .pQueuePriorities = prio };
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f,
         .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
@@ -1152,15 +1176,19 @@ static int vk_init_one(void)
     hle_batch_install(&v->t);           /* strip batching sees every recorded command */
     g_hle_glsl_vk11 = !c->vk13;
     v->t.vkGetDeviceQueue(v->dev, v->qfam, 0, &v->queue);
+    v->present = v->queue;
+    if (own_present) {
+        v->t.vkGetDeviceQueue(v->dev, v->qfam, 1, &v->present);
+    }
     hle_log("xbased-hle-back", "vk: device \"%s\" api %u.%u.%u driver 0x%x floor=ok "
             "plus: gpl=%d eds3=%d dbuf=%d m5=%d sscaled=%d local_read=%d fbfetch=%d fbloop=%d "
-            "cache_control=%d swapchain=%d legacy_vattr=%d present_wait=%d",
+            "cache_control=%d swapchain=%d legacy_vattr=%d present_wait=%d coarse=%d",
             v->props.deviceName, VK_API_VERSION_MAJOR(v->props.apiVersion),
             VK_API_VERSION_MINOR(v->props.apiVersion),
             VK_API_VERSION_PATCH(v->props.apiVersion), v->props.driverVersion,
             c->gpl, c->eds3, c->descriptor_buffer, c->maint5, c->sscaled,
             c->local_read, c->fbfetch, c->fbloop, c->cache_control, c->swapchain, c->legacy_vattr,
-            c->present_wait);
+            c->present_wait, c->coarse);
     hle_log("xbased-hle-back", "vk: bc=%d vids=%d push=%d push_desc=%d cbc=%d cbc_any=%d "
             "x4444=%d d24s8=%d vk13=%d dyn_render=%d sync2=%d eds1=%d eds2=%d "
 #ifdef XBASED_DOZEN

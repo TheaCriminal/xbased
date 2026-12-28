@@ -90,12 +90,12 @@ static uint64_t coarse_ns(void)
  * time on (g_tstill_raw: a pause's start; a hold's, HOLD_RUN_NS after it)
  * and goes on from there at the end, the time it stood left out (g_t0_raw
  * later by it). It is g_t0_guest at the host's g_t0_raw, and goes g_trate
- * times as fast from there (nc_speed). A seqlock: the guest's CPU writes,
- * any thread reads. */
+ * times as fast from there (nc_speed_q32). A seqlock: the guest's CPU
+ * writes, any thread reads. */
 static uint32_t g_tseq;
 static bool g_tstill;
 static uint64_t g_tstill_raw, g_t0_raw, g_t0_guest;
-static unsigned g_trate = 1;
+static uint64_t g_trate = NC_SPEED_OWN;
 
 static uint64_t raw_ns(void)
 {
@@ -112,7 +112,7 @@ typedef struct GuestTime {
     bool still;                 /* it stands still, or will */
     uint64_t still_raw;         /* ... from when (host ns) */
     uint64_t t0_raw, t0_guest;
-    unsigned rate;
+    uint64_t rate;
     uint64_t raw;               /* the host's time now */
 } GuestTime;
 
@@ -139,11 +139,18 @@ static void time_read(GuestTime *g)
     }
 }
 
+/* The host's time d as long as the guest has it (signed: another thread's
+ * clock a moment behind the one that wrote t0) */
+static uint64_t at_rate(uint64_t d, uint64_t rate)
+{
+    return rate == NC_SPEED_OWN ? d : (uint64_t)(((__int128)(int64_t)d * (__int128)rate) >> 32);
+}
+
 static uint64_t guest_now(void)
 {
     GuestTime g;
     time_read(&g);
-    return g.t0_guest + ((g.still && g.raw > g.still_raw ? g.still_raw : g.raw) - g.t0_raw) * g.rate;
+    return g.t0_guest + at_rate((g.still && g.raw > g.still_raw ? g.still_raw : g.raw) - g.t0_raw, g.rate);
 }
 
 /* The time to stand still keep ns from now (still), or to go on: the time
@@ -165,18 +172,18 @@ static uint64_t time_write(bool still, uint64_t keep)
     return out;
 }
 
-/* The console's speed as the front end wants it now (nc_speed), if it isn't
- * the guest's clocks' yet: both go on from where they are, at it. The guest's
- * CPU's thread, its time going on. */
+/* The console's speed as the front end and the display want it now
+ * (nc_speed_q32), if it isn't the guest's clocks' yet: both go on from where
+ * they are, at it. The guest's CPU's thread, its time going on. */
 void nc_ke_speed_take(NcKernel *k)
 {
-    const unsigned rate = nc_speed();
-    if (rate == g_trate || g_tstill) {
+    const uint64_t rate = nc_speed_q32(), was = g_trate;
+    if (rate == was || g_tstill) {
         return;
     }
     const uint64_t raw = raw_ns();
     __atomic_fetch_add(&g_tseq, 1, __ATOMIC_ACQ_REL);
-    __atomic_store_n(&g_t0_guest, g_t0_guest + (raw - g_t0_raw) * g_trate, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_t0_guest, g_t0_guest + at_rate(raw - g_t0_raw, was), __ATOMIC_RELAXED);
     __atomic_store_n(&g_t0_raw, raw, __ATOMIC_RELAXED);
     __atomic_store_n(&g_trate, rate, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_tseq, 1, __ATOMIC_RELEASE);
@@ -184,7 +191,9 @@ void nc_ke_speed_take(NcKernel *k)
     if (k->cpu) {
         nc_cpu_tsc_rate(k->cpu, rate);
     }
-    nc_log("xbased-native", "speed: x%u", rate);
+    if ((rate + NC_SPEED_OWN / 2) >> 32 != (was + NC_SPEED_OWN / 2) >> 32) {
+        nc_log("xbased-native", "speed: x%u", nc_speed());
+    }
 }
 
 void nc_ke_pause_begin(void)
@@ -214,7 +223,7 @@ bool nc_ke_hold_begin(void)
         return false;                   /* paused (a hold in a pause's work): nothing to leave out */
     }
     g_hold_raw = raw_ns();
-    time_write(true, HOLD_RUN_NS / g_trate);
+    time_write(true, HOLD_RUN_NS / nc_speed());
     return true;
 }
 
@@ -265,7 +274,8 @@ uint64_t nc_ke_host_ns(uint64_t guest_ns)
     GuestTime g;
     time_read(&g);
     const int64_t ahead = (int64_t)(guest_ns - g.t0_guest);
-    const uint64_t due = g.t0_raw + (uint64_t)(ahead > 0 ? (ahead + g.rate - 1) / g.rate : ahead);
+    const uint64_t due = g.t0_raw + (ahead <= 0 || g.rate == NC_SPEED_OWN ? (uint64_t)ahead :
+                                     (uint64_t)((((unsigned __int128)ahead << 32) + g.rate - 1) / g.rate));
     if (!g.still || due <= g.still_raw) {
         return due;                     /* going on, or due before it stands still */
     }
@@ -2161,7 +2171,7 @@ void nc_ke_end(void)
     g_tseq = 0;
     g_tstill = false;
     g_tstill_raw = g_t0_raw = g_t0_guest = 0;
-    g_trate = 1;
+    g_trate = NC_SPEED_OWN;
     g_hold_raw = g_held_out_ns = g_held_max_ns = 0;
     g_holds = 0;
     g_refreshes = 0;

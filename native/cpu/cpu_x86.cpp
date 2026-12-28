@@ -3076,10 +3076,10 @@ extern "C" void nc_cpu_guest_tsc_set(NcCpu *cpu, uint64_t count)
     f->cycle_offset = rdtsc_now() - (uint64_t)((((unsigned __int128)count << 32) + f->tsc_ratio - 1) / f->tsc_ratio);
 }
 
-extern "C" void nc_cpu_tsc_rate(NcCpu *cpu, unsigned n)
+extern "C" void nc_cpu_tsc_rate(NcCpu *cpu, uint64_t rate)
 {
     const uint64_t c = nc_cpu_guest_tsc(cpu, rdtsc_now());
-    cpu->frame->tsc_ratio = tsc_ratio_q32() * n;
+    cpu->frame->tsc_ratio = (uint64_t)(((unsigned __int128)tsc_ratio_q32() * rate) >> 32);
     nc_cpu_guest_tsc_set(cpu, c);
 }
 

@@ -113,6 +113,8 @@ typedef struct HleCaps {
     bool unused_att;            /* (with it) a pipeline drawn with a target or a depth buffer
                                    it has and the pass has not
                                    (VK_EXT_dynamic_rendering_unused_attachments) */
+    bool coarse;                /* VK_KHR_fragment_shading_rate: a draw's pixels shaded two by
+                                   two (vk/draw.c, the interpreters') */
     bool fbfetch;               /* local read (+ push descriptors or pooled sets):
                                    combiner stages that sample the bound colour target
                                    read it as an input attachment (vk/draw.c
@@ -160,6 +162,7 @@ typedef struct HleVk {
     VkPhysicalDevice phys;
     VkDevice dev;
     VkQueue queue;
+    VkQueue present;            /* the window's presents': one of its own (vkdev.c own_present), else queue */
     uint32_t qfam;
     struct VolkDeviceTable t;   /* device-level entry points of `dev` (volk.h declares
                                  * only the struct tag, no typedef) */
@@ -193,7 +196,8 @@ const char *hle_vk_result_text(VkResult r);
 void hle_vk_set_ready(void);
 /* g_hvk.queue's external synchronization: the render thread, the window's
  * presenter and a capture submit to it. Not held over a wait for a pass of
- * the presenter's (hle_vk_idle). */
+ * the presenter's (hle_vk_idle). g_hvk.present, where it is another, is the
+ * presenter's alone and needs none. */
 void hle_vk_queue_lock(void);
 void hle_vk_queue_unlock(void);
 /* Waits for all that went to the queue before the call, the presenter's

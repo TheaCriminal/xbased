@@ -27,7 +27,8 @@ static const CfgDoc k_docs[] = {
     {"debug.quirks", "Debug: driver workarounds on with a plus or off with a minus, like -present_cpu_wait,+no_gpl "
                      "(no_gpl vb_align present_cpu_wait state_after_pipeline vi_after_pipeline eq_depth_step "
                      "lrz_clear blend_const_reset no_push_desc ds_same_load z_eq_w fresh_clear swap_w32 "
-                     "no_timestamps no_wbuf no_sem_wait, all for every one)"},
+                     "no_timestamps no_wbuf no_sem_wait vb_align4 fan_lists copy_align cube_dxt fog_nan "
+                     "no_interp mulz_min, all for every one)"},
     {"debug.gpu", "Debug: the graphics card by its number (0, 1...), as the log's \"vk: GPU\" lines list them; in "
                   "xbased.ini, for all games, from xbased's next start"},
     {"debug.gamma", "Debug: 0 leaves out the game's own gamma ramp"},
@@ -111,8 +112,8 @@ static const CfgDoc k_docs[] = {
     {"touch.sticks", "The touch controller's stick clicks: buttons (L3 and R3 on the screen, moved and sized in the editor) or tap "
                      "(a stick tapped twice and held)"},
     {"touch.vibrate", "The device's vibration with player 1's rumble: 1 while the touch controller plays, always (with any controller too), 0 off"},
-    {"android.orientation", "Screen orientation: landscape (turning with the phone while its auto-rotate is on) or reversed "
-                            "(always the other way up)"},
+    {"android.orientation", "Screen orientation: auto (sideways, turning with the phone while its auto-rotate is on), landscape or "
+                            "reversed (always that way up)"},
     {"android.refresh", "Screen refresh rate: auto (the fastest multiple of 60 Hz) or system (as the phone sets it), from the next start"},
     {"android.sustained", "Steady performance: 1 keeps the clocks the phone can hold for long (where it offers it), from the next start"},
     {"touch.layout", "Touch controller layout: the editor's moves and sizes, name:x,y,size;... (Reset in the editor clears it)"},

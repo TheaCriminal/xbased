@@ -1,5 +1,44 @@
 # xbased changelog
 
+## 1.4.10 (2026-12)
+
+### Changes
+- Games stop far less when something new comes on screen and its shaders have
+  to be made, above all on AMD graphics such as the ROG Ally's. Halo 2, The
+  Godfather, From Russia with Love and Splashdown were the worst.
+- After any other pause in a game the picture goes on at once.
+- What a game copies to the console's temporary drives while you play is kept
+  in memory instead of being written to the disk. On phones and SD cards that
+  copying made games and their movies stutter. If a game leaves something there
+  for its next time, as Halo does with its levels, it's written once after you
+  close it.
+- What a game has read from its disc stays in memory too, and what comes next
+  is read ahead. It helps with network folders, SD cards, slow hard disks and
+  real discs.
+- Games in a network folder stop less while they open their files.
+- On a screen that isn't exactly 60 or 120 Hz the whole game goes at the
+  screen's pace, its sound and its movies too, so that everything moves evenly.
+  The difference is 2 % at most, and there's none while you play with other
+  consoles.
+- Screen orientation on Android can stay fixed. It's Automatic, Landscape or
+  Landscape, reversed, and the last two don't turn with the phone (#915).
+- The bar of an update goes on while it's being installed (#933).
+
+### Fixes
+- Games ran at half their speed on some NVIDIA graphics cards since 1.4.8, a
+  GeForce GTX 1660 SUPER among them (#938).
+- Games ran a little slow with a frame limit just under the screen's rate, like
+  the ones set in NVIDIA's panel for G-Sync.
+- Fable closed on Android with the latest Turnip drivers.
+- With the driver that Qualcomm phones come with, Fable showed white squares on
+  its ground and walls (#925) and its glow came and went.
+- If a shader crashes the graphics driver, the game is drawn with another one
+  from the next time on and goes past that point.
+- Project Gotham Racing 2 closed as a race was loading (#908).
+- White flashes in Tomb Raider: Legend.
+- Psychonauts lost its whole scene for a moment now and then.
+- The Memory page of the console's dashboard was slow with many saves (#937).
+
 ## 1.4.9 (2026-12)
 
 ### New
@@ -34,7 +73,7 @@
   Windows (#884, #920, #927).
 - NFL 2K3 stayed on a black screen (#507).
 - MechAssault 2 stopped at its fifth mission (#363).
-- RalliSport Challenge 2 froze at loading a stage on Android, Mac and the other
+- RalliSport Challenge 2 froze when loading a stage on Android, Mac and the other
   ARM versions (#935).
 - Tork: Prehistoric Punk could go black at its first scene (#764).
 - Shrek had rectangles around the leaves and their shadows (#919).

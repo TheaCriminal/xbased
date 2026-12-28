@@ -71,6 +71,10 @@ void hle_present_at(uint64_t ns);
 void hle_present_held(uint64_t now);
 uint64_t hle_present_held_next(void);
 uint64_t hle_present_sent(void);
+/* The presents handed over so far, and one of the last 16 by its number, from
+ * 0: when the driver's call for it ended (CLOCK_MONOTONIC ns) and how long
+ * it took. */
+uint64_t hle_present_calls(uint64_t n, uint64_t *end, uint64_t *took);
 /* When the subframes start again without a new frame (CLOCK_MONOTONIC ns),
  * for the loop to look then: 0 while none wait for it. */
 int64_t hle_present_subframes_at(void);

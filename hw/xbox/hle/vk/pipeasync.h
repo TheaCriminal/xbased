@@ -85,7 +85,7 @@ bool hle_pipe_queue(uint64_t hash, const void *key, uint64_t vsh, const uint32_t
                     uint32_t nslots);
 /* Render thread: a build finished since the last call (recorded when made);
  * false when none. */
-bool hle_pipe_take(uint64_t *hash, VkPipeline *p, HlePbResult *r, uint64_t *vsh);
+bool hle_pipe_take(uint64_t *hash, VkPipeline *p, HlePbResult *r);
 /* Builds queued or running. */
 uint32_t hle_pipe_inflight(void);
 /* Hybrid with no interpreters (hle_pipe_no_interpreters), or with theirs

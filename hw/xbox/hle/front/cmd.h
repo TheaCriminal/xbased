@@ -369,6 +369,8 @@ typedef struct HleCmdDraw {
     uint32_t rt_xa;             /* 1: the colour target is bound as X8R8G8B8 over an A8R8G8B8
                                    one's image (pb/pbdraw.c object): its alpha blended as 1
                                    and left as it is */
+    uint32_t mesh;              /* where its positions lie in the console's memory (0: in the
+                                   draw itself): the passes over a mesh share it */
 } HleCmdDraw;
 
 #define HLE_DRAW_TAP1(s) (16u << (s))       /* taps: stage s's, a quad's only one of its target */

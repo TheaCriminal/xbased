@@ -4,13 +4,16 @@
  * memory and a hard disk folder of the test's own, under the address
  * sanitizer. What a title's paths, partitions and handles may do to the
  * emulator itself is what is looked at: nothing outside the hard disk
- * folder, nothing past a table or a buffer of the kernel's.
+ * folder, nothing past a table or a buffer of the kernel's. Built with
+ * -DCACHE_DRIVE the same cases are a cache drive's, whose files are in
+ * memory (native/core/memfs.h).
  *
  *   clang -O1 -g -fsanitize=address -I<repo> tests/native/kernel/io_test.c \
  *       native/kernel/io.c native/kernel/ob.c native/kernel/pool.c native/core/xdvdfs.c \
- *       native/state/state.c -lz -lpthread -o io_test
+ *       native/core/memfs.c native/core/hostmem.c native/state/state.c -lz -lpthread -o io_test
  */
 #include "native/kernel/kernel.h"
+#include "native/core/memfs.h"
 #include "native/core/irq.h"
 #include "native/core/xdvdfs.h"
 #include "native/core/chd_image.h"
@@ -18,6 +21,7 @@
 #include "native/state/sections.h"
 #include "native/state/state.h"
 
+#include <fcntl.h>
 #include <dirent.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -120,6 +124,7 @@ uint32_t nc_ke_mutant_owner(NcKernel *k, uint32_t mutant) { (void)k; (void)mutan
 bool nc_fold_attach(int fd) { (void)fd; return false; }
 void nc_fold_detach(int fd) { (void)fd; }
 bool nc_fold_is(int fd) { (void)fd; return false; }
+bool nc_fold_file_at(int fd, uint64_t off, uint64_t *start, uint64_t *end) { (void)fd; (void)off; (void)start; (void)end; return false; }
 bool nc_fold_fd_path(int fd, char *out, size_t cap) { (void)fd; (void)out; (void)cap; return false; }
 bool nc_fold_read(int fd, void *buf, size_t len, uint64_t off) { (void)fd; (void)buf; (void)len; (void)off; return false; }
 NcVmDma nc_vm_dma;
@@ -212,7 +217,7 @@ static uint32_t oattr(const char *path)
 }
 
 enum {
-    FILE_OPEN = 1, FILE_CREATE = 2, FILE_OPEN_IF = 3,
+    FILE_OPEN = 1, FILE_CREATE = 2, FILE_OPEN_IF = 3, FILE_OVERWRITE_IF = 5,
     OPT_DIR = 0x01, SYNC = 0x20, NOT_DIR = 0x40,
     GENERIC_READ = (int)0x80000000u, GENERIC_WRITE = 0x40000000, DELETE = 0x00010000,
 };
@@ -266,7 +271,7 @@ static bool exists(const char *fmt, ...)
     vsnprintf(p, sizeof(p), fmt, ap);
     va_end(ap);
     struct stat st;
-    return stat(p, &st) == 0;
+    return nc_fs_stat(p, &st) == 0;
 }
 
 static void remove_tree(const char *path)
@@ -292,7 +297,14 @@ static void remove_tree(const char *path)
     rmdir(path);
 }
 
-#define P1 "\\Device\\Harddisk0\\Partition1"
+#ifdef CACHE_DRIVE
+#define PN "Partition5"
+#define ROOT NC_MEM_ROOT
+#else
+#define PN "Partition1"
+#define ROOT g_root
+#endif
+#define P1 "\\Device\\Harddisk0\\" PN
 
 /* ---- the cases ---- */
 
@@ -306,7 +318,7 @@ static void test_files(void)
     memcpy(g_mem + BUF, "hello, xbox", 11);
     CHECK(nt_io("NtWriteFile", h, BUF, 11, 0, &n) == ST_OK && n == 11);
     CHECK(nt_close(h) == ST_OK);
-    CHECK(exists("%s/Partition1/saves/a.sav", g_root));
+    CHECK(exists("%s/" PN "/saves/a.sav", ROOT));
     /* the name in another case, as FATX finds it */
     CHECK(nt_create(P1 "\\SAVES\\A.SAV", GENERIC_READ, 1, FILE_OPEN, SYNC | NOT_DIR, &h) == ST_OK);
     memset(g_mem + BUF, 0, 64);
@@ -353,11 +365,12 @@ static void test_names(void)
         char p[64];
         snprintf(p, sizeof(p), P1 "\\names\\%s", t[i].name);
         CHECK(nt_create(p, GENERIC_WRITE, 0, FILE_CREATE, SYNC | NOT_DIR, &h) == ST_OK && nt_close(h) == ST_OK);
-        CHECK(exists("%s/Partition1/names/%s", g_root, t[i].host));
+        CHECK(exists("%s/" PN "/names/%s", ROOT, t[i].host));
         snprintf(p, sizeof(p), P1 "\\names\\%s", t[i].other);
         CHECK(nt_create(p, GENERIC_READ, 1, FILE_OPEN, SYNC | NOT_DIR, &h) == ST_OK && nt_close(h) == ST_OK);
         CHECK(listed(dir, t[i].name));
     }
+#ifndef CACHE_DRIVE
     char p[1400];
     snprintf(p, sizeof(p), "%s/Partition1/names/\xC3\xA9t\xC3\xA9", g_root);
     FILE *f = fopen(p, "wb");
@@ -374,8 +387,78 @@ static void test_names(void)
         CHECK(listed(dir, "\xE0 moi"));
     }
 #endif
+#endif
     CHECK(nt_close(dir) == ST_OK);
     printf("%s names no host takes as they are\n", g_fail == before ? "PASS" : "FAIL");
+}
+
+/* The attributes of a name (NtQueryFullAttributesFile), read without opening
+ * it, are those its open handle gives, and where there are none the answer is
+ * the open's */
+static uint32_t attributes(const char *path, uint8_t o[0x38])
+{
+    g_at = SCRATCH;
+    const uint32_t oa = oattr(path), info = take(0x38), a[2] = {oa, info};
+    const uint32_t st = (uint32_t)call("NtQueryFullAttributesFile", a);
+    memcpy(o, g_mem + info, 0x38);
+    return st;
+}
+
+static uint32_t as_opened(const char *path)
+{
+    uint8_t by_name[0x38], by_handle[0x38] = {0};
+    uint32_t h;
+    const uint32_t st = attributes(path, by_name), so = nt_create(path, 0, 7, FILE_OPEN, 0, &h);
+    CHECK(st == so);
+    if (so == ST_OK) {
+        g_at = SCRATCH;
+        const uint32_t iosb = take(8), info = take(0x38), a[5] = {h, iosb, info, 0x38, 34};
+        CHECK(call("NtQueryInformationFile", a) == ST_OK);
+        memcpy(by_handle, g_mem + info, 0x38);
+        CHECK(nt_close(h) == ST_OK);
+        memset(by_name + 8, 0, 8);      /* (the last access, which may move on) */
+        memset(by_handle + 8, 0, 8);
+        CHECK(!memcmp(by_name, by_handle, 0x38));
+    }
+    return st;
+}
+
+static void test_attributes(void)
+{
+    const int before = g_fail;
+    uint32_t h, n = 0;
+    CHECK(nt_create(P1 "\\facts", GENERIC_READ, 3, FILE_CREATE, OPT_DIR | SYNC, &h) == ST_OK && nt_close(h) == ST_OK);
+    CHECK(nt_create(P1 "\\facts\\A long name for it.sav", GENERIC_WRITE, 3, FILE_CREATE, SYNC | NOT_DIR, &h) == ST_OK);
+    CHECK(nt_io("NtWriteFile", h, BUF, 5000, 0, &n) == ST_OK && n == 5000);
+    CHECK(as_opened(P1 "\\facts\\A long name for it.sav") == ST_OK);        /* open and written to */
+    CHECK(nt_close(h) == ST_OK);
+    uint8_t o[0x38];
+    CHECK(attributes(P1 "\\facts\\A long name for it.sav", o) == ST_OK && *(uint64_t *)(o + 0x28) == 5000 &&
+          *(uint64_t *)(o + 0x20) == 8192 && *(uint32_t *)(o + 0x30) == 0x80);
+    CHECK(as_opened(P1 "\\facts\\A long name for it.sav") == ST_OK);
+    CHECK(as_opened(P1 "\\FACTS\\a LONG name for IT.SAV") == ST_OK);
+    CHECK(as_opened(P1 "\\facts") == ST_OK && as_opened(P1 "\\Facts\\") == ST_OK && as_opened(P1) == ST_OK);
+    CHECK(attributes(P1 "\\facts", o) == ST_OK && *(uint32_t *)(o + 0x30) == 0x10);
+    CHECK(as_opened(P1 "\\facts\\none.sav") == 0xC0000034u);
+    CHECK(as_opened(P1 "\\facts\\ALONGN~1.SAV") == 0xC0000034u);          /* no name of the console's */
+    CHECK(as_opened(P1 "\\facts\\*.sav") == 0xC0000034u);
+    CHECK(as_opened(P1 "\\nowhere\\none.sav") == 0xC000003Au);
+    as_opened(P1 "\\facts\\A long name for it.sav\\inside");
+    static const char *const odd[] = {" ", "nul", "\xE9t\xE9.sav", "dots..."};
+    for (size_t i = 0; i < sizeof(odd) / sizeof(odd[0]); i++) {
+        char p[128];
+        snprintf(p, sizeof(p), P1 "\\facts\\%s", odd[i]);
+        CHECK(as_opened(p) == 0xC0000034u);
+        CHECK(nt_create(p, GENERIC_WRITE, 3, FILE_CREATE, SYNC | NOT_DIR, &h) == ST_OK && nt_close(h) == ST_OK);
+        CHECK(as_opened(p) == ST_OK);
+    }
+    /* deleted while a handle has it open: neither opens nor tells it */
+    CHECK(nt_create(P1 "\\facts\\gone.sav", GENERIC_WRITE | DELETE, 7, FILE_CREATE, SYNC | NOT_DIR, &h) == ST_OK);
+    CHECK(nt_delete(P1 "\\facts\\gone.sav") == ST_OK);
+    as_opened(P1 "\\facts\\gone.sav");
+    CHECK(nt_close(h) == ST_OK);
+    CHECK(as_opened(P1 "\\facts\\gone.sav") == 0xC0000034u);
+    printf("%s a name's attributes are its handle's\n", g_fail == before ? "PASS" : "FAIL");
 }
 
 static void test_dotdot(void)
@@ -503,8 +586,179 @@ static void test_partition0(void)
     const uint32_t a[5] = {h, iosb, info, 16, 10};
     CHECK((uint32_t)call("NtSetInformationFile", a) != ST_OK);
     CHECK(nt_close(h) == ST_OK);
-    CHECK(exists("%s/Partition1/saves/move.sav", g_root) && !exists("%s/Partition0", g_root));
+    CHECK(exists("%s/" PN "/saves/move.sav", ROOT) && !exists("%s/Partition0", g_root));
     printf("%s nothing is renamed into or deleted from the raw disk\n", g_fail == before ? "PASS" : "FAIL");
+}
+
+/* A file renamed: within its drive, in place of another where it's asked for;
+ * to another drive the console's kernel doesn't (a title copies it then) */
+static uint32_t nt_rename(uint32_t h, const char *to, bool replace)
+{
+    g_at = SCRATCH;
+    const uint32_t name = astr(to), info = take(16), iosb = take(8);
+    wr(info, replace);
+    memcpy(g_mem + info + 8, g_mem + name, 8);
+    const uint32_t a[5] = {h, iosb, info, 16, 10};
+    return (uint32_t)call("NtSetInformationFile", a);
+}
+
+static void test_rename(void)
+{
+    const int before = g_fail;
+    uint32_t h, n;
+    CHECK(nt_create(P1 "\\saves\\one.sav", GENERIC_READ | GENERIC_WRITE | DELETE, 0, FILE_CREATE, SYNC | NOT_DIR, &h) == ST_OK);
+    memcpy(g_mem + BUF, "one", 3);
+    CHECK(nt_io("NtWriteFile", h, BUF, 3, 0, &n) == ST_OK && n == 3);
+    CHECK(nt_rename(h, P1 "\\saves\\two.sav", false) == ST_OK);
+    CHECK(exists("%s/" PN "/saves/two.sav", ROOT) && !exists("%s/" PN "/saves/one.sav", ROOT));
+    CHECK(nt_rename(h, P1 "\\saves\\a.sav", false) == 0xC0000035u);
+    CHECK(nt_rename(h, P1 "\\saves\\a.sav", true) == ST_OK);
+#ifdef CACHE_DRIVE
+    CHECK(nt_rename(h, "\\Device\\Harddisk0\\Partition2\\other.sav", true) == 0xC00000D4u);
+#else
+    CHECK(nt_rename(h, "\\Device\\Harddisk0\\Partition5\\other.sav", true) == 0xC00000D4u);
+#endif
+    CHECK(nt_close(h) == ST_OK);
+    CHECK(nt_create(P1 "\\saves\\A.sav", GENERIC_READ, 1, FILE_OPEN, SYNC | NOT_DIR, &h) == ST_OK);
+    CHECK(nt_io("NtReadFile", h, BUF, 64, 0, &n) == ST_OK && n == 3 && !memcmp(g_mem + BUF, "one", 3));
+    CHECK(nt_close(h) == ST_OK);
+    printf("%s a file renamed keeps to its drive\n", g_fail == before ? "PASS" : "FAIL");
+}
+
+/* A title at a session's start with its cache drive, as XMountUtilityDrive
+ * does: the drive the console's table (the disk's sector 4) has as its own,
+ * used as it is or, where the title wants it clean, formatted; else drive
+ * and table taken, and formatted. Then one file made there (name NULL:
+ * none). */
+static void mount_cache(uint32_t title, unsigned drive, bool clean, const char *name)
+{
+    char path[64], file[96];
+    uint32_t h, n;
+    CHECK(nt_create("\\Device\\Harddisk0\\Partition0", GENERIC_READ | GENERIC_WRITE, 3, FILE_OPEN, SYNC, &h) == ST_OK);
+    CHECK(nt_io("NtReadFile", h, BUF, 512, 4 * 512, &n) == ST_OK && n == 512);
+    const uint32_t at = 8 + drive * 12;
+    if (rd(BUF) != 0x97315286u) {
+        memset(g_mem + BUF, 0, 512);
+        wr(BUF, 0x97315286u);
+        wr(BUF + 4, 2);
+        g_mem[BUF + 510] = 0x55;
+        g_mem[BUF + 511] = 0xAA;
+    }
+    const bool own = rd(BUF + at) == title && rd(BUF + at + 4) == drive;
+    wr(BUF + at, title);
+    wr(BUF + at + 4, drive);
+    wr(BUF + at + 8, 1);
+    CHECK(nt_io("NtWriteFile", h, BUF, 512, 4 * 512, &n) == ST_OK && n == 512 && nt_close(h) == ST_OK);
+    snprintf(path, sizeof(path), "\\Device\\Harddisk0\\Partition%u", drive + 3);
+    CHECK(nt_create(path, GENERIC_READ | GENERIC_WRITE, 3, FILE_OPEN, SYNC, &h) == ST_OK);
+    if (!own || clean) {
+        memset(g_mem + BUF, 0, 4096);
+        memcpy(g_mem + BUF, "FATX", 4);
+        wr(BUF + 4, title);
+        wr(BUF + 8, 32);
+        g_k.title_id = title;
+        CHECK(nt_io("NtWriteFile", h, BUF, 4096, 0, &n) == ST_OK && n == 4096);
+    }
+    CHECK(nt_close(h) == ST_OK);
+    if (name) {
+        snprintf(file, sizeof(file), "%s\\%s", path, name);
+        CHECK(nt_create(file, GENERIC_WRITE, 0, FILE_OVERWRITE_IF, SYNC | NOT_DIR, &h) == ST_OK);
+        memset(g_mem + BUF, (int)title, 4096);
+        CHECK(nt_io("NtWriteFile", h, BUF, 4096, 0, &n) == ST_OK && n == 4096 && nt_close(h) == ST_OK);
+    }
+}
+
+static bool cached(unsigned drive, const char *name)
+{
+    char p[96];
+    snprintf(p, sizeof(p), NC_MEM_ROOT "/Partition%u/%s", drive + 3, name);
+    return exists("%s", p);
+}
+
+/* The cache drives over sessions, each as another process has it: what a
+ * title left is there the next time; not what one leaves that formats its
+ * drive at each start; nor a session's with a savestate in it, which leaves
+ * those from before and their table; and a drive given to another title
+ * since is empty. */
+static void test_cache_drives(void)
+{
+    const int before = g_fail;
+    enum { KEEPS = 0x4D530004, CLEAN = 0x4D53004B, OTHER = 0x41410001 };
+    const uint32_t was = g_k.title_id;
+#define BEGIN(clear) nc_io_cache_drives_begin(g_root, clear)
+#define END()                                                                                                          \
+    do {                                                                                                               \
+        nc_io_cache_drives_end();                                                                                      \
+        CHECK(nc_io_cache_drives_wait(20000));                                                                         \
+        nc_mem_drop();                                                                                                 \
+    } while (0)
+    /* emptied at each start: nothing of the session is written */
+    BEGIN(true);
+    mount_cache(KEEPS, 2, false, "map");
+    mount_cache(CLEAN, 1, true, "one");
+    CHECK(!exists("%s/Partition5/map", g_root) && cached(2, "map") && cached(1, "one"));
+    END();
+    CHECK(!cached(2, "map") && !exists("%s/cache-drives.bin.idx", g_root));
+    BEGIN(false);
+    CHECK(!cached(2, "map") && !cached(1, "one"));
+    mount_cache(KEEPS, 2, false, "map");
+    mount_cache(CLEAN, 1, true, "one");
+    END();
+    CHECK(!cached(2, "map") && exists("%s/cache-drives.bin.idx", g_root));
+    BEGIN(false);
+    CHECK(cached(2, "map") && cached(1, "one"));
+    mount_cache(KEEPS, 2, false, NULL);
+    CHECK(cached(2, "map"));
+    mount_cache(CLEAN, 1, true, "two");             /* (its own again: it's one that always does) */
+    CHECK(!cached(1, "one") && cached(1, "two"));
+    END();
+    BEGIN(false);
+    CHECK(cached(2, "map") && !cached(1, "two"));
+    mount_cache(CLEAN, 1, true, "three");
+    END();
+    BEGIN(false);
+    CHECK(cached(2, "map") && !cached(1, "three"));
+    /* a savestate's session: OTHER takes both, none of it stays */
+    nc_io_cache_drives_state();
+    mount_cache(OTHER, 2, false, "state");
+    mount_cache(OTHER, 1, false, "state");
+    CHECK(!cached(2, "map"));
+    END();
+    BEGIN(false);
+    CHECK(cached(2, "map") && !cached(2, "state") && !cached(1, "state"));
+    mount_cache(KEEPS, 2, false, NULL);
+    CHECK(cached(2, "map"));
+    /* given to another, and the session never got to its end */
+    mount_cache(OTHER, 2, false, "lost");
+    nc_mem_drop();
+    BEGIN(false);
+    CHECK(!cached(2, "map") && !cached(2, "lost"));
+    mount_cache(KEEPS, 2, false, "map");
+    END();
+    BEGIN(false);
+    CHECK(cached(2, "map"));
+    END();
+    BEGIN(true);
+    CHECK(!cached(2, "map"));
+    mount_cache(KEEPS, 2, false, "again");          /* (its own, never formatted since: used as it is) */
+    END();
+    BEGIN(false);
+    CHECK(!cached(2, "map") && !cached(2, "again"));
+    mount_cache(KEEPS, 2, false, "again");
+    END();
+    for (int i = 0; i < 2; i++) {
+        BEGIN(false);
+        CHECK(!cached(2, "map") && cached(2, "again"));
+        END();
+    }
+    BEGIN(true);
+    END();
+    BEGIN(false);
+    CHECK(!cached(2, "again") && nc_mem_usage(NC_MEM_ROOT "/Partition5", 512) == 0);
+#undef BEGIN
+#undef END
+    g_k.title_id = was;
+    printf("%s the cache drives over sessions\n", g_fail == before ? "PASS" : "FAIL");
 }
 
 /* A handle's number is the last one closed, as the console's kernel gives
@@ -611,6 +865,7 @@ static void test_handles(void)
  * the kernel's buffers: no such path, and no byte past the buffer. Made on
  * the host directly (through the kernel a path that long can't be made);
  * skipped where the host can't hold one. */
+#ifndef CACHE_DRIVE
 static void test_long_path(void)
 {
     const int before = g_fail;
@@ -680,6 +935,7 @@ static void test_save_dates(void)
     }
     printf("%s a title's saves have each its own second\n", g_fail == before ? "PASS" : "FAIL");
 }
+#endif
 
 /* A completion port lasts as long as a handle or an open file has it, in
  * whichever order they close (#922). */
@@ -722,6 +978,7 @@ static void test_ports(void)
 
 /* No state while the title's save is being written, and one again once its
  * file, still open, has been left alone (Legacy of Kain: Defiance, #832) */
+#ifndef CACHE_DRIVE
 static void test_state_while_saving(void)
 {
     const int before = g_fail;
@@ -741,6 +998,7 @@ static void test_state_while_saving(void)
     CHECK(!nc_io_state_drain(&g_k, 0));
     printf("%s a state waits for the save being written, not for its file to close\n", g_fail == before ? "PASS" : "FAIL");
 }
+#endif
 
 /* The open files in a savestate: a state names each by its place in the
  * hard disk folder, and one that names a place outside is refused. Last:
@@ -754,8 +1012,8 @@ static void test_state(void)
     CHECK(nc_file_state_save(&b) && !b.fail);
     NcRd r = {b.p, b.len, 0, false};
     CHECK(nc_file_state_load(&r, NC_STATE_V_FILE));
-    static const char was[] = "Partition1/saves/state.sav";
-    static const char *const bad[] = {"../io_escape_state.sav", "Partition1/../../io_escape_state.sav",
+    static const char was[] = PN "/saves/state.sav";
+    static const char *const bad[] = {"../io_escape_state.sav", PN "/../../io_escape_state.sav",
                                       "/io_escape_state.sav", "C:\\io_escape_state.sav"};
     uint8_t *at = NULL;
     for (size_t i = 0; b.p && i + sizeof(was) <= b.len && !at; i++) {
@@ -802,6 +1060,7 @@ int main(void)
     g_k.vm = &g_vm;
     g_disc.fd = -1;
     g_k.disc = &g_disc;
+    g_f.r[NC_ESP] = SCRATCH;            /* (a log line's return address) */
     for (unsigned t = 0; t < NC_OB_TYPES; t++) {
         g_k.type_va[t] = 0x8000 + 16 * t;
     }
@@ -812,17 +1071,31 @@ int main(void)
 
     test_files();
     test_names();
+    test_attributes();
     test_dotdot();
     test_links();
+#ifdef CACHE_DRIVE
+    CHECK(exists(NC_MEM_ROOT "/Partition5/saves"));
+#endif
     test_partitions();
+#ifdef CACHE_DRIVE
+    CHECK(!exists(NC_MEM_ROOT "/Partition5/saves"));    /* (formatted) */
+    test_files();
+#endif
     test_volumes();
     test_partition0();
+    test_rename();
+    test_cache_drives();
+#ifdef CACHE_DRIVE
+    test_files();                       /* (the drives emptied) */
+#else
     test_save_dates();
+    test_long_path();
+    test_state_while_saving();
+#endif
     test_handle_order();
     test_handles();
-    test_long_path();
     test_ports();
-    test_state_while_saving();
     test_state();
 
     usleep(300000);                     /* the files closed on their thread */

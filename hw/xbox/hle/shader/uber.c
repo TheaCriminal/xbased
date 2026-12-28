@@ -194,11 +194,7 @@ static const char k_vs_head[] =
     "uint cw(uint i) { return u[i >> 2][i & 3u]; }\n"
     /* vsh.c's k_lib: the operations as the stand-ins do them */
     HLE_NVDOT_GLSL
-    "vec4 mulz(vec4 a, vec4 b) {\n"
-    "  vec4 r = a * b;\n"
-    "  vec4 z = vec4(equal(a, vec4(0.0))) + vec4(equal(b, vec4(0.0)));\n"
-    "  return mix(r, vec4(0.0), greaterThan(z, vec4(0.0)));\n"
-    "}\n"
+    "%s"                                                /* mulz (ff.h) */
     "vec4 dst4(vec4 a, vec4 b) { return vec4(1.0, a.y * b.y, a.z, b.w); }\n"
     "vec4 rcp4(float x) { return vec4(x == 0.0 ? uintBitsToFloat(0x7F800000u) : 1.0 / x); }\n"
     "vec4 rcc4(float x) {\n"
@@ -344,6 +340,7 @@ static const char k_vs_tail[] =
     "  vec2 scr = oPos.xy;\n"
     "%s"
     "  vec2 ndc = scr * pc.vp + vec2(-1.0, 1.0);\n"
+    "  if (pc.psc[18] == %uu && oPos.z > 0.0 && oPos.z < 16777215.0) oPos.z = floor(oPos.z);\n"
     "%s"
     "  gl_Position = vec4(ndc * w, (fl & %uu) != 0u ? 0.0 : zC, w);\n"
     "%s%s"
@@ -355,6 +352,7 @@ static const char k_vs_tail[] =
 static void vs_tail(Buf *b)
 {
     put(b, k_vs_tail, HLE_UBER_V_SPECOFF, HLE_SUBPIXEL_GLSL("scr", "w") HLE_TEXEL_EDGE_GLSL("scr"),
+        HLE_UBER_ZSNAP,
         g_hle_glsl_zinv ? HLE_ZNORM_GLSL("oPos.z", "zN") HLE_ZRANGE_GLSL("zN") HLE_ZCLIP_INV_GLSL("zN", "w", "zC")
                         : HLE_ZNORM_GLSL("oPos.z", "zN") HLE_ZRANGE_GLSL("zN") HLE_ZCLIP_GLSL("zN", "w", "zC"),
         HLE_UBER_V_ZFREE | HLE_UBER_V_WBUF,
@@ -362,14 +360,17 @@ static void vs_tail(Buf *b)
 }
 
 /* An attribute read from the arrays (uber.h pull) as the host's vertex fetch
- * gives it: missing components 0, 0, 1. The words may lie off a word's edge
- * (a 16-bit attribute's place in a vertex). */
+ * gives it: missing components 0, 0, 1. It may lie off a word's edge (a 16-bit
+ * attribute's place in a vertex, a stride of 6 or 3). */
 static const char k_vs_pull[] =
     "layout(set = %u, binding = 1) uniform usamplerBuffer uArr;\n"
     "vec4 pull(int i) {\n"
-    "  uint d = u[(%uu + uint(i)) >> 2][(%uu + uint(i)) & 3u], ty = d & 7u, n = ((d >> 3) & 3u) + 1u, b = 10u + ((d >> 5) & 15u);\n"
-    "  uint p = pc.mvp[b >> 2][b & 3u], at = d >> 9, sh = (at & 3u) * 8u;\n"
-    "  int w = int((p >> 7) + (p & 127u) * uint(gl_VertexIndex) + (at >> 2));\n"
+    "  uint d = u[(%uu + uint(i)) >> 2][(%uu + uint(i)) & 3u], ty = d & 7u, n = ((d >> 3) & 3u) + 1u;\n"
+    "  uint a = (d >> 5) & 15u, b = a < 6u ? 10u + a : a - 5u;\n"        /* (hle_uber_place) */
+    "  uint p = pc.mvp[b >> 2][b & 3u], st = p & 127u;\n"
+    "  st = st < 65u ? st * 4u : st < 97u ? st * 4u - 258u : st * 2u - 193u;\n"   /* (hle_uber_stride) */
+    "  uint at = (p >> 7) * %uu + st * uint(gl_VertexIndex) + (d >> 9), sh = (at & 3u) * 8u;\n"
+    "  int w = int(at >> 2);\n"
     "  uint nw = ty == 1u ? n : (ty == 2u || ty == 3u) ? 1u : (n + 1u) >> 1;\n"
     "  uvec4 r = uvec4(0u);\n"
     "  uint lo = texelFetch(uArr, w).r;\n"
@@ -405,15 +406,15 @@ static bool reword(Buf *b, const char *from, const char *to)
     return true;
 }
 
-static void vs_head(Buf *b, unsigned set, bool pull)
+static void vs_head(Buf *b, unsigned set, unsigned pull)
 {
     char in[2560];
     if (pull) {
-        snprintf(in, sizeof(in), k_vs_pull, set, (unsigned)HLE_UBER_LAYOUT_AT, (unsigned)HLE_UBER_LAYOUT_AT);
+        snprintf(in, sizeof(in), k_vs_pull, set, (unsigned)HLE_UBER_LAYOUT_AT, (unsigned)HLE_UBER_LAYOUT_AT, pull);
     } else {
         snprintf(in, sizeof(in), "layout(location = 0) in vec4 vin[16];\n#define VIN(i) vin[i]\n");
     }
-    put(b, k_vs_head, set, (unsigned)(HLE_UBER_WORDS / 4), in);
+    put(b, k_vs_head, set, (unsigned)(HLE_UBER_WORDS / 4), in, hle_mulz_glsl());
 }
 
 /* (pull) the push block's mvp as words, what the text reads of it as floats the
@@ -564,7 +565,7 @@ static const char k_ff_body[] =
 /* The two in one text, by the config's step count (0: the fixed function's key):
  * a pipeline each was twice the pipelines to have ready, and what a driver
  * takes its time on is the pixel stage beside it. */
-size_t hle_uber_vs_glsl(char *buf, size_t cap, unsigned set, bool pull)
+size_t hle_uber_vs_glsl(char *buf, size_t cap, unsigned set, unsigned pull)
 {
     Buf b = { buf, cap, 0, false };
     put(&b, "#version 450\n#extension GL_EXT_control_flow_attributes : enable\n%s", hle_push_glsl());
@@ -578,7 +579,8 @@ size_t hle_uber_vs_glsl(char *buf, size_t cap, unsigned set, bool pull)
     put(&b, "%s  if (cw(5u) == 0u) {\n%s  } else {\n", k_vs_main, k_ff_body);
     put(&b, k_vs_prog, (unsigned)HLE_VSH_MAX_SLOTS, (unsigned)HLE_UBER_STEPS_AT, (unsigned)HLE_UBER_STEP_WORDS);
     /* a program writing no oFog: the fog its vertex finds left (vsh.c tail) */
-    put(&b, "  if (!fogw) { int m = gl_VertexIndex %% 6; O[5].x = pc.mvp[m >> 2][m & 3]; fogw = true; }\n  }\n");
+    put(&b, "  if (!fogw) { int m = (fl & %uu) != 0u ? 0 : gl_VertexIndex %% 6; O[5].x = pc.mvp[m >> 2][m & 3]; "
+        "fogw = true; }\n  }\n", HLE_UBER_V_MANY);
     vs_tail(&b);
     return b.overflow || (pull && !vs_words(&b)) ? 0 : b.len;
 }

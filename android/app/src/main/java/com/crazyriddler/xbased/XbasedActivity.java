@@ -112,16 +112,16 @@ public class XbasedActivity extends SDLActivity {
      *  android.orientation says (xbased.ini's) */
     @Override
     public void setOrientationBis(int w, int h, boolean resizable, String hint) {
-        turnScreen(XbasedPaths.setting(this, "android.orientation", "landscape"));
+        turnScreen(XbasedPaths.setting(this, "android.orientation", "auto"));
     }
 
     private String mWay = "";
 
-    /** native (dash_settings.c), when the setting changes: landscape (the
-     *  usual way up, turned with the phone while its auto-rotate is on) or
-     *  reversed (always the other way up, #915) */
+    /** native (dash_settings.c), when the setting changes: auto (either way
+     *  up, turned with the phone while its auto-rotate is on), landscape or
+     *  reversed (always that way up, #915) */
     public boolean turnScreen(String way) {
-        final boolean back = "reversed".equals(mWay) && !"reversed".equals(way);
+        final boolean back = "reversed".equals(mWay) && "auto".equals(way);
         mWay = way;
         ask(back);
         if (back) {
@@ -135,7 +135,8 @@ public class XbasedActivity extends SDLActivity {
     private void ask(boolean usual) {
         try {
             setRequestedOrientation("reversed".equals(mWay) ? ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
-                    : usual ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE : ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE);
+                    : usual || "landscape".equals(mWay) ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                    : ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE);
         } catch (RuntimeException e) {
             /* (as the phone has it) */
         }

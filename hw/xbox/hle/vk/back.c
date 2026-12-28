@@ -670,9 +670,9 @@ static VkCommandBuffer cb_get(void)
             VkMemoryBarrier2 mb = {
                 .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
                 .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+                .srcAccessMask = hle_any_write(),
                 .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT };
+                .dstAccessMask = hle_any_read() | hle_any_write() };
             VkDependencyInfo di = {
                 .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
                 .memoryBarrierCount = 1, .pMemoryBarriers = &mb };
@@ -814,6 +814,9 @@ static bool open_pass(bool lrz_off)
         .pDepthAttachment = ds ? &da : NULL, .pStencilAttachment = stencil ? &sa : NULL };
     pt_pass_begin(cb, w, h, rt ? (int)rt->fmt : -1, ds != NULL, pf);
     T.vkCmdBeginRendering(cb, &ri);
+    if (hle_quirk(HLE_QUIRK_DEPTH_AFTER_PASS)) {
+        hle_draw_depth_lost();
+    }
     if (in_pass_clear) {
         VkClearAttachment za = { .aspectMask = in_pass_clear,
                                  .clearValue.depthStencil = { g_back.pend_z, g_back.pend_s } };

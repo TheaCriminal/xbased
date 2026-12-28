@@ -204,6 +204,14 @@ extern bool g_hle_glsl_fognan;
 #define HLE_FOGNAN_VS_GLSL "  vFog = isnan(vFog) ? 1e30 : clamp(vFog, -1e18, 1e18);\n"
 #define HLE_FOGNAN_PS_GLSL "(isnan(fogf) || vFog > 1e20)"
 
+/* mulz(a, b), the vertex programs' product: 0 where either factor is,
+ * whatever the other. Mesa's compilers know the usual text for an instruction
+ * of their own. Where one can't compile that (HLE_QUIRK_MULZ_MIN) the smaller
+ * factor tells, against the smallest normal number, which they leave as it
+ * is, and madz(a, b, c) picks the whole sum the same way. */
+extern bool g_hle_glsl_mulz_min;
+const char *hle_mulz_glsl(void);
+
 static inline const char *hle_push_glsl(void)
 {
     return g_hle_push_ssbo ? HLE_PUSH_SSBO_GLSL : HLE_PUSH_GLSL;

@@ -5039,8 +5039,9 @@ static void update_poll(void)
         break;
     case UPD_INSTALLING:
         {
-            const int pc = upd_progress();
-            snprintf(msg, sizeof(msg), T(S_UPDATING), upd_version());
+            bool installing;
+            const int pc = upd_progress(&installing);
+            snprintf(msg, sizeof(msg), T(installing ? S_UPD_INSTALLING : S_UPDATING), upd_version());
             g_toast_bar = pc < 0 ? -1 : (float)pc / 100.0f;
             snprintf(D.toast, sizeof(D.toast), pc < 0 ? "%s" : "%s  %d%%", msg, pc);
             D.toast_until = ui_time() + 0.5;

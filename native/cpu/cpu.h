@@ -183,8 +183,9 @@ void nc_cpu_request_interrupt(NcCpu *cpu);
 void nc_cpu_cycle_offset_add(NcCpu *cpu, uint64_t ticks);
 /* The host cycle counter (CNTVCT), the ticks nc_cpu_cycle_offset_add takes. */
 uint64_t nc_cpu_host_cycles(void);
-/* The guest CPU's thread: its RDTSC goes n times as fast from now on. */
-void nc_cpu_tsc_rate(NcCpu *cpu, unsigned n);
+/* The guest CPU's thread: its RDTSC goes at this rate from now on (Q32: 1 << 32
+ * the console's own, core/irq.h nc_speed_q32). */
+void nc_cpu_tsc_rate(NcCpu *cpu, uint64_t rate);
 /* The guest's RDTSC count as the host's counter was at `at`, and setting it
  * (WRMSR's, a savestate's: the count goes on from there). */
 uint64_t nc_cpu_guest_tsc(NcCpu *cpu, uint64_t at);

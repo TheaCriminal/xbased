@@ -215,9 +215,13 @@ static HlePbResult part_get(Parts *t, unsigned kind, uint64_t key, const VkGraph
         ci.flags |= VK_PIPELINE_CREATE_LIBRARY_BIT_KHR |
                     (cache_only ? VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT : 0);
         const int64_t t0 = g_get_monotonic_time();
+        const uint64_t was = stages ? hle_drvcrash_text_set(kind == PART_PRE ? d->vs_text : d->fs_key) : 0;
         hle_drvcrash_build_enter();
         vr = T.vkCreateGraphicsPipelines(g_hvk.dev, hle_pcache_get(), 1, &ci, NULL, &p);
         hle_drvcrash_build_leave();
+        if (stages) {
+            hle_drvcrash_text_set(was);
+        }
         *built_ms += (g_get_monotonic_time() - t0) / 1000.0;
         if (vr != VK_SUCCESS) {
             p = VK_NULL_HANDLE;

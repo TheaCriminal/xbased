@@ -18,6 +18,7 @@
 #include "native/app/shader_opts.h"
 #include "native/app/win_mods.h"
 #include "native/core/xcheat.h"
+#include "native/kernel/kernel.h"
 #ifdef __ANDROID__
 #include "native/app/gpu_driver.h"
 #include "native/compat/android/android_app.h"
@@ -34,6 +35,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "native/net/share.h"
@@ -538,14 +540,13 @@ static void rows_graphics(List *l)
 
 #ifdef __ANDROID__
 /* The screen's orientation (#915), for the menus and the games alike: held
- * sideways the usual way, or always the other way up (a phone whose
- * auto-rotate is off never turned there). XbasedActivity's start reads it
- * by itself; a change here is told at once. */
+ * sideways either way up, as the phone turns it, or always one of the two.
+ * XbasedActivity's start reads it by itself; a change here is told at once. */
 static void row_phone_turn(List *l)
 {
-    static const char *const tv[] = {"landscape", "reversed"};
-    const char *tn[] = {T(S_PHONE_LANDSCAPE), T(S_PHONE_REVERSED)};
-    opt_choice(l, S_PHONE_TURN, "android.orientation", tv, tn, 2, "landscape");
+    static const char *const tv[] = {"auto", "landscape", "reversed"};
+    const char *tn[] = {T(S_AUTO), T(S_PHONE_LANDSCAPE), T(S_PHONE_REVERSED)};
+    opt_choice(l, S_PHONE_TURN, "android.orientation", tv, tn, 3, "auto");
     static char told[16];
     const char *v = cfg_get(&D.global, "android.orientation");
     if (strcmp(told, v ? v : tv[0])) {
@@ -893,9 +894,20 @@ static void stick_step(Config *c, int what, int l, int r, int by, int lo, int hi
 /* the cache partitions emptied now, asked first */
 static void clear_cache_now(Dash *d)
 {
-    const char *hdd = cfg_get(&d->global, "hdd");
-    const int n = cfg_clear_game_cache(hdd && hdd[0] ? hdd : NULL);
-    dash_toast(T(n < 0 ? S_CACHE_CLEAR_FAIL : S_CACHE_CLEARED));
+    const char *set = cfg_get(&d->global, "hdd");
+    char hdd[1100];
+    if (set && set[0]) {
+        snprintf(hdd, sizeof(hdd), "%s", set);
+    } else {
+        snprintf(hdd, sizeof(hdd), "%shdd", cfg_data_dir());
+    }
+    struct stat st;
+    const bool there = stat(hdd, &st) == 0 && S_ISDIR(st.st_mode);
+    if (there) {
+        nc_io_closes_wait(-1);  /* (the last game's files, the drives' among them) */
+        nc_io_cache_drives_begin(hdd, true);
+    }
+    dash_toast(T(there ? S_CACHE_CLEARED : S_CACHE_CLEAR_FAIL));
 }
 
 /* The game cache (#308): emptied before each game (cache.clear=, off by

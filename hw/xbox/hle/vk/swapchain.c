@@ -25,9 +25,11 @@
  * (GPL-3.0-or-later); FSR 1 is AMD's ffx_fsr1.h (MIT,
  * licenses/amd-fsr1.license.txt).
  *
- * The queue is the render thread's too (hle_vk_queue_lock): queue order
+ * The passes go by the render thread's queue (hle_vk_queue_lock): queue order
  * puts our reads of a frame after its writes, and the render thread's next
- * write of the slot after our reads (its barriers). The device table is the
+ * write of the slot after our reads (its barriers). The presents have one of
+ * their own where there is another (own_queue), each behind its pass by its
+ * semaphore. The device table is the
  * presenter's own: the render thread's wraps its commands for
  * strip batching (batch.c). The surface follows the window: a new window
  * gets a new surface and swapchain, none drops them.
@@ -907,6 +909,9 @@ static bool init(void)
 static struct { uint64_t at, id; uint32_t idx; } g_held[HELD_MOST];
 static unsigned g_nheld;
 static uint64_t g_at, g_sent;
+#define CALLS_KEPT 16
+static struct { uint64_t end, took; } g_call[CALLS_KEPT];   /* the driver's last calls (hle_present_calls) */
+static uint64_t g_calls;
 /* The presents' numbers, which grow from one swapchain to the next: the last
  * one's, the last handed over's, and the swapchain's first */
 static uint64_t g_pid, g_out, g_pid_first;
@@ -1001,6 +1006,12 @@ static VkResult wait_passes(uint64_t v, uint64_t ns)
     return r;
 }
 
+/* The presents go by a queue of their own (vkdev.c), this thread's alone */
+static bool own_queue(void)
+{
+    return g_hvk.present != g_hvk.queue;
+}
+
 /* Every submit of the presenter's done (the timeline), and with the queue
  * idle its presents' waits too: what a swapchain or image being replaced
  * may still be used by. */
@@ -1015,9 +1026,13 @@ static void idle(void)
         r = wait_passes(g_ps.submitted, 2000000000ull);
     } while (r == VK_TIMEOUT && !hle_vk_lost());
     hle_vk_check(r, "vkWaitSemaphores (present)");
-    hle_vk_queue_lock();
-    r = T.vkQueueWaitIdle(g_hvk.queue);
-    hle_vk_queue_unlock();
+    if (own_queue()) {
+        r = T.vkQueueWaitIdle(g_hvk.present);   /* (this thread's alone) */
+    } else {
+        hle_vk_queue_lock();
+        r = T.vkQueueWaitIdle(g_hvk.queue);
+        hle_vk_queue_unlock();
+    }
     hle_vk_check(r, "vkQueueWaitIdle (present)");
 }
 
@@ -1317,6 +1332,9 @@ static bool make_swapchain(uint32_t w, uint32_t h, uint32_t top)
     if (!ok || vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_hvk.phys, g_ps.surf, &caps) != VK_SUCCESS) {
         hle_log("xbased-hle-back", "present: the window's surface can't be presented to");
         return false;
+    }
+    if (!caps.maxImageExtent.width || !caps.maxImageExtent.height) {
+        return false;       /* (minimized: it has no size, and a swapchain needs one) */
     }
     VkSurfaceFormatKHR fmts[32];
     uint32_t nf = 32;
@@ -2376,6 +2394,13 @@ uint64_t hle_present_sent(void)
     return g_sent;
 }
 
+uint64_t hle_present_calls(uint64_t n, uint64_t *end, uint64_t *took)
+{
+    *end = g_call[n % CALLS_KEPT].end;
+    *took = g_call[n % CALLS_KEPT].took;
+    return g_calls;
+}
+
 uint64_t hle_present_held_next(void)
 {
     return g_nheld ? g_held[0].at : 0;
@@ -2737,7 +2762,7 @@ static void img_pass_rect(VkCommandBuffer cb, PsFrame *f, VkDescriptorSet ds, Ps
     T.vkCmdEndRendering(cb);
     barrier(cb, t->img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT);
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, hle_any_read());
 }
 
 /* A pass of pipeline p over all of image t from src (extra: the shader's
@@ -2796,7 +2821,7 @@ static bool sl_input(VkCommandBuffer cb, PsFrame *f, VkImageView src, const HleF
     if (hle_slang_frame(g_sl.run[SL_SIG], cb, g_sl.frames, out, &mo, vp, 1, 1, 60.0f)) {
         barrier(cb, g_sl.mid.img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT);
+                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, hle_any_read());
         *out = mo;
     }
     return true;
@@ -3340,7 +3365,7 @@ uint32_t hle_ov_tex_from_screen(uint32_t *w, uint32_t *h)
             /* the frame's image: drawn and sampled before (ALL_COMMANDS), read
              * by the copy, then sampled again as it was */
             barrier(cb, g_ps.f.img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, hle_any_write(),
                     VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
             barrier(cb, t->img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
@@ -3777,6 +3802,73 @@ static void wait_brief(uint64_t value)
     }
 }
 
+#ifdef PRESENT_WAIT
+/* A limiter holds vkQueuePresentKHR until its rate has room for one more
+ * (RivaTuner's, a driver's own), and a driver may until the display has. Where
+ * the presents share the render thread's queue (no other in the family, AMD's
+ * and Intel's: own_queue), its lock is held meanwhile, and that thread waits
+ * for it with the game's next work to send. So where the last calls were held
+ * the wait is ours, before the call and out of the lock, until the shortest
+ * time between two of them is almost over. One now and then goes without it,
+ * to see whether they still are. */
+#define HOLD_NS    2000000              /* a call that long was held, */
+#define HOLD_LEFT  1000000              /* what of it is left to the call, */
+#define HOLD_AGAIN 600                  /* and the calls until one goes without: twice as many each time it was held */
+static struct {
+    unsigned chain;                     /* the swapchain it is so for, */
+    uint64_t from;                      /* ... its first call */
+    uint64_t every;                     /* the calls held end this far apart (0: they aren't held) */
+    unsigned left, again;
+} g_hold;
+
+/* Before a call: how long it waited (ns); -1: the call to see by */
+static int64_t hold_wait(void)
+{
+    if (g_hold.chain != g_ps.chain) {
+        g_hold.chain = g_ps.chain;
+        g_hold.from = g_calls;
+        g_hold.every = 0;
+    }
+    if (!g_hold.every) {
+        unsigned held = 0;
+        uint64_t every = 0;
+        for (uint64_t i = g_calls - 1; g_calls >= g_hold.from + CALLS_KEPT && i > g_calls - CALLS_KEPT; i--) {
+            const uint64_t apart = g_call[i % CALLS_KEPT].end - g_call[(i - 1) % CALLS_KEPT].end;
+            held += g_call[i % CALLS_KEPT].took >= HOLD_NS;
+            every = !every || apart < every ? apart : every;
+        }
+        if (held < CALLS_KEPT * 3 / 4) {
+            return 0;
+        }
+        HLE_RUN_STATIC(unsigned, s_logged, 0)
+        if (s_logged++ < 4) {
+            hle_log("xbased-hle-back", "present: the calls are held (%.1f ms from one to the next): waited for before them",
+                    every / 1e6);
+        }
+        g_hold.every = every;
+        g_hold.left = g_hold.again = HOLD_AGAIN;
+    }
+    if (!g_hold.left--) {
+        return -1;
+    }
+    const uint64_t now = mono_ns(), till = g_call[(g_calls - 1) % CALLS_KEPT].end + g_hold.every - HOLD_LEFT;
+    if (g_hold.every <= HOLD_LEFT || till <= now || till > now + g_hold.every) {
+        return 0;
+    }
+    const struct timespec ts = {(time_t)(till / 1000000000ull), (long)(till % 1000000000ull)};
+    clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+    return (int64_t)(mono_ns() - now);
+}
+
+/* The call to see by took ns */
+static void hold_seen(int64_t ns)
+{
+    g_hold.from = g_calls;
+    g_hold.every = ns >= HOLD_NS ? g_hold.every : 0;
+    g_hold.left = g_hold.again = MIN(g_hold.again * 2, HOLD_AGAIN * 64);
+}
+#endif
+
 /* An image drawn, to the display */
 static VkResult hand_over(uint32_t idx, uint64_t id)
 {
@@ -3790,12 +3882,27 @@ static VkResult hand_over(uint32_t idx, uint64_t id)
     if (g_hvk.caps.present_wait) {
         pi.pNext = g_hvk.caps.present_wait == 1 ? (const void *)&id1 : &id2;
     }
+    const int64_t waited = own_queue() ? 0 : hold_wait();
+#else
+    const int64_t waited = 0;
 #endif
-    hle_vk_queue_lock();
+    if (!own_queue()) {
+        hle_vk_queue_lock();
+    }
     const int64_t t0 = hle_now_ns();
-    const VkResult r = T.vkQueuePresentKHR(g_hvk.queue, &pi);
-    g_present_ns += hle_now_ns() - t0;
-    hle_vk_queue_unlock();
+    const VkResult r = T.vkQueuePresentKHR(g_hvk.present, &pi);
+    const int64_t took = hle_now_ns() - t0;
+    g_present_ns += took;
+    g_call[g_calls % CALLS_KEPT].end = mono_ns();
+    g_call[g_calls++ % CALLS_KEPT].took = (uint64_t)(took + MAX(waited, 0));
+#ifdef PRESENT_WAIT
+    if (waited < 0) {
+        hold_seen(took);
+    }
+#endif
+    if (!own_queue()) {
+        hle_vk_queue_unlock();
+    }
     g_out = id;
 #ifdef PRESENT_WAIT
 #ifdef __linux__
